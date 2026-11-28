@@ -1,0 +1,65 @@
+package ai.openassistant.android
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** One message of a Responses API `input` array. [role] is "user" or "assistant". */
+data class ResponseInputMessage(val role: String, val text: String)
+
+/** An OpenAI HTTP failure, keeping the status so callers can tell auth from other errors. */
+class ChatGptHttpException(val status: Int, detail: String) :
+    IllegalStateException("OpenAI request failed (HTTP $status): $detail")
+
+/** A failure reported inside the event stream (`error` / `response.failed`). */
+class ChatGptStreamException(message: String) : IllegalStateException(message)
+
+internal sealed interface ResponsesStreamEvent {
+    data class TextDelta(val text: String) : ResponsesStreamEvent
+    data object Completed : ResponsesStreamEvent
+    data class Failed(val message: String) : ResponsesStreamEvent
+}
+
+/**
+ * Payload construction and server-sent-event parsing for streamed `POST /v1/responses`,
+ * kept free of networking so it can be unit tested.
+ */
+internal object ResponsesStream {
+    fun buildPayload(model: String, input: List<ResponseInputMessage>, instructions: String?): String {
+        require(input.isNotEmpty()) { "input must not be empty" }
+        val messages = JSONArray()
+        for (message in input) {
+            require(message.role == "user" || message.role == "assistant") { "Unsupported role ${message.role}" }
+            messages.put(JSONObject().put("role", message.role).put("content", message.text))
+        }
+        val payload = JSONObject()
+            .put("model", model)
+            .put("input", messages)
+            .put("store", false)
+            .put("stream", true)
+        if (!instructions.isNullOrBlank()) payload.put("instructions", instructions)
+        return payload.toString()
+    }
+
+    /** Parses one SSE line. Returns null for lines that carry nothing the client needs. */
+    fun parseLine(line: String): ResponsesStreamEvent? {
+        if (!line.startsWith("data:")) return null
+        val data = line.removePrefix("data:").trim()
+        if (data.isEmpty() || data == "[DONE]") return null
+        val event = runCatching { JSONObject(data) }.getOrNull() ?: return null
+        return when (event.optString("type")) {
+            "response.output_text.delta" -> event.optString("delta").takeIf { it.isNotEmpty() }
+                ?.let { ResponsesStreamEvent.TextDelta(it) }
+            "response.completed", "response.incomplete" -> ResponsesStreamEvent.Completed
+            "response.failed" -> ResponsesStreamEvent.Failed(
+                event.optJSONObject("response")?.optJSONObject("error")?.optString("message")
+                    ?.takeIf { it.isNotBlank() } ?: "The response failed."
+            )
+            "error" -> ResponsesStreamEvent.Failed(
+                event.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: event.optString("message").takeIf { it.isNotBlank() }
+                    ?: "Responses API error."
+            )
+            else -> null
+        }
+    }
+}

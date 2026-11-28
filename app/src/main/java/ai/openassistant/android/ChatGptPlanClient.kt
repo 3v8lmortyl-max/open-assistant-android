@@ -4,6 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.crypto.ECDSAVerifier
@@ -38,6 +43,14 @@ class ChatGptPlanClient(context: Context) {
         .callTimeout(90, TimeUnit.SECONDS)
         .build()
     private val vault = TokenVault(appContext)
+
+    // Streaming replies can legitimately outlast a whole-call timeout; bound idle reads instead.
+    private val streamingHttp by lazy {
+        http.newBuilder()
+            .callTimeout(0, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
 
     private data class Discovery(
         val issuer: String,
@@ -186,6 +199,57 @@ class ChatGptPlanClient(context: Context) {
         }
     }
 
+    /**
+     * Streams a multi-turn Responses API reply as text deltas, using the same ChatGPT plan
+     * credentials and request shape as [verifyInference] (`store:false`, `stream:true`).
+     *
+     * The flow is cold and cancellable: cancelling the collector cancels the HTTP call, which
+     * unblocks the reader immediately. It completes on `response.completed` and fails with
+     * [ChatGptHttpException] or [ChatGptStreamException] otherwise.
+     */
+    fun streamResponse(
+        model: String,
+        input: List<ResponseInputMessage>,
+        instructions: String? = null,
+    ): Flow<String> = callbackFlow {
+        val token = withContext(Dispatchers.IO) { vault.accessToken() }
+            ?: throw IllegalStateException("Connect ChatGPT first.")
+        val request = Request.Builder()
+            .url("https://api.openai.com/v1/responses")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "text/event-stream")
+            .post(
+                ResponsesStream.buildPayload(model, input, instructions)
+                    .toRequestBody("application/json".toMediaType())
+            )
+            .build()
+        val call = streamingHttp.newCall(request)
+        launch(Dispatchers.IO) {
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) throw apiError(response.code, response.body?.string().orEmpty())
+                    val source = response.body?.source() ?: error("The Responses API returned an empty stream.")
+                    var completed = false
+                    while (!completed && !source.exhausted()) {
+                        val line = source.readUtf8Line() ?: break
+                        when (val event = ResponsesStream.parseLine(line)) {
+                            is ResponsesStreamEvent.TextDelta -> send(event.text)
+                            ResponsesStreamEvent.Completed -> completed = true
+                            is ResponsesStreamEvent.Failed -> throw ChatGptStreamException(event.message)
+                            null -> Unit
+                        }
+                    }
+                    if (!completed) error("The Responses API stream ended before response.completed.")
+                }
+                close()
+            } catch (e: Throwable) {
+                // After cancellation the channel is already closed and this is a no-op.
+                close(e)
+            }
+        }
+        awaitClose { call.cancel() }
+    }.buffer(kotlinx.coroutines.channels.Channel.UNLIMITED)
+
     private fun loadDiscovery(): Discovery {
         val request = Request.Builder()
             .url("https://auth.openai.com/.well-known/openid-configuration")
@@ -291,6 +355,6 @@ class ChatGptPlanClient(context: Context) {
                 ?: json.optString("detail").takeIf { it.isNotBlank() }
                 ?: body.take(400)
         }.getOrDefault(body.take(400))
-        return IllegalStateException("OpenAI request failed (HTTP $status): $detail")
+        return ChatGptHttpException(status, detail)
     }
 }
