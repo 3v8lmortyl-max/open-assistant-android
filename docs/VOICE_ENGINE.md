@@ -93,12 +93,41 @@ in another STT/TTS engine or model client means implementing one interface.
   speaking. `stop()` silences immediately; pending utterances are tracked by id, so late
   callbacks from stopped utterances are ignored.
 
+## Voice barge-in (interrupting by speaking)
+
+Pipeline: `AudioRecord` (`VOICE_COMMUNICATION` → platform AEC/NS; fallbacks `VOICE_RECOGNITION`,
+`MIC`) → `AcousticEchoCanceler` + `NoiseSuppressor` when available → `SpeechOnsetDetector`
+(energy onset with separate quiet/echo floors, 400 ms echo calibration at every speaking start,
+2× threshold and 360 ms sustained speech while TTS is audible; relaxed when output is a headset;
+adapted from Mika, Apache-2.0) → interruption handling inside `ConversationEngine` →
+`SpeechRecognizer`.
+
+1. The monitor runs only during Processing/Speaking (one capture session, no recording kept).
+2. On onset: `SpeechGate.hold()` silences TTS in the same handler (measured stop latency 0 ms in
+   engine time; device audio flush time is platform-dependent), the monitor is cancelled **and
+   joined**, then the recognizer starts — the two never hold the mic together.
+3. The model request keeps streaming until a partial transcript is real user speech (≥ 3 letters,
+   or a stop word) and not contained in the reply text (echo check from OpenClaw). Then the
+   request is cancelled, the shown part of the reply is kept as an interrupted turn, and the
+   utterance becomes the next turn ("Stop. What is 5 plus 5?" is sent as-is; "Stop" alone
+   cancels without a new request).
+4. No speech, an echo, or no confirmation within 2.5 s ⇒ false trigger: the unfinished sentences
+   are replayed, text that arrived meanwhile follows, and the monitor restarts 1.5× stricter.
+   After two false triggers voice interrupt pauses for that reply (tap still works).
+5. Stale streaming events are dropped by turn id; a turn cannot complete while held.
+6. Metrics: `ConversationState.lastInterruption` (detected, speech stopped, request cancelled,
+   new turn started), shown on the voice screen.
+7. Fallbacks: monitor unavailable (permission, busy mic, init failure) ⇒ tap-to-interrupt only;
+   the **Voice interrupt** switch turns the feature off.
+
 ## Tests
 
 `gradle :app:testDebugUnitTest` (Gradle 8.13+, JDK 17+, Android SDK 36):
 
 * `ConversationEngineTest` (27): state transitions, cancellation, duplicate-input prevention,
-  speech interruption and barge-in, context preservation, error recovery and retry, TTS failure.
+  speech interruption, context preservation, error recovery and retry, TTS failure.
+* `BargeInTest` (16), `SpeechOnsetDetectorTest` (9), `SpeechGateTest` (3): voice barge-in,
+  echo rejection, false triggers, timeouts, mic exclusivity, stale events, hands-free.
 * `SentenceChunkerTest` (12): boundaries, abbreviations, decimals, code blocks, markdown.
 * `ResponsesStreamTest` (5): request payload shape and SSE parsing.
 
@@ -110,8 +139,13 @@ in another STT/TTS engine or model client means implementing one interface.
   have not been confirmed against the plan-usage endpoint.
 * No access-token refresh: the stored `refresh_token` is not used yet, so after the access
   token expires the voice screen shows "Reconnect" and the user signs in again.
-* No voice barge-in while the assistant is speaking (the user interrupts by tapping); this
-  avoids the recognizer hearing the TTS output without echo cancellation.
+* Barge-in: speech during detection and recognizer start-up (~0.5–0.8 s) is not transcribed, so
+  a question spoken without a pause may lose its first word; "Stop, …" patterns are unaffected.
+  Feeding the captured pre-roll to the recognizer (`EXTRA_AUDIO_SOURCE`, API 33+) is future work.
+* Echo cancellation quality depends on the device; on loud speakers without effective AEC, false
+  triggers are absorbed by the resume path but cost a short pause.
+* The audio mode is not switched to `MODE_IN_COMMUNICATION` (it changes routing on many phones),
+  which on some devices weakens AEC.
 * `SpeechRecognizer` quality, offline support and silence timeouts depend on the device's
   recognition service. Some devices play a start beep on every session.
 
@@ -126,3 +160,8 @@ in another STT/TTS engine or model client means implementing one interface.
 7. Deny microphone permission twice: "Open settings" is offered.
 8. Background the app while listening or speaking: mic closes, speech stops.
 9. **Account → Run inference verification** still returns `Token sharing works.`
+10. Ask "Explain neural networks", then while it speaks say "Stop. What is 5 plus 5?" without
+    touching the screen: speech stops, the reply is marked Interrupted, "Ten" follows.
+11. While it speaks, stay silent near the speaker at normal volume for a full reply: no
+    interruption (or at most a brief pause and resume).
+12. With Bluetooth headphones: barge-in still works and is more sensitive.

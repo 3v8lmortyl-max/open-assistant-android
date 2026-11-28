@@ -40,9 +40,23 @@ The `feature/voice-engine` branch adds a voice-first assistant on top of the aut
 - Android `SpeechRecognizer` with live partial transcripts and hands-free listening sessions
 - Streamed Responses API replies through the existing `ChatGptPlanClient` (no API key)
 - Sentence-by-sentence Android `TextToSpeech` with immediate interruption
+- **Voice barge-in**: speak over the assistant ("Stop. What is 5 plus 5?") without touching the
+  screen — echo-aware detection, soft interrupt with resume on false triggers
 - An explicit state machine (Idle, Listening, Processing, Speaking, Interrupted, Error)
 
-After signing in, the app opens the voice screen; **Account** returns to the POC screen.
-Run the unit tests with `gradle :app:testDebugUnitTest`.
+## Phone agent (experimental)
 
-See [docs/VOICE_ENGINE.md](docs/VOICE_ENGINE.md) for the architecture, concurrency model, and limitations.
+Started from the **Agent** screen after enabling the Open Assistant accessibility service:
+
+- Accessibility-tree screen understanding (`ScreenState`), compact text for the model
+- Typed, validated actions (AndroidWorld vocabulary) with post-action verification
+- Task state machine with bounded retries, loop detection, re-planning and user takeover
+- Risk classification; sending, paying, posting, deleting and security changes need your OK;
+  passwords are never typed by the agent; visible Stop banner; local audit log
+- Local memory (approved preferences, app knowledge, episodes), skills (`check_wifi`) and a tool
+  registry
+
+Run the unit tests with `gradle :app:testDebugUnitTest` (130 tests).
+
+Docs: [ARCHITECTURE.md](docs/ARCHITECTURE.md), [VOICE_ENGINE.md](docs/VOICE_ENGINE.md),
+[research report](docs/research/PHASE1_RESEARCH.md), [NOTICE](NOTICE).
