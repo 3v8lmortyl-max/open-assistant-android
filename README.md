@@ -32,3 +32,17 @@ The GitHub Actions workflow also assembles a debug APK on pushes to `m1-auth-poc
 A successful identity login alone is not sufficient: the app enables inference only when OpenAI grants `chatgpt.tokens.use.direct` and `resource.invoke`.
 
 See [docs/AUTH_POC.md](docs/AUTH_POC.md) for the eligibility basis, security constraints, and acceptance criteria.
+
+## Voice conversation engine
+
+The `feature/voice-engine` branch adds a voice-first assistant on top of the authenticated client:
+
+- Android `SpeechRecognizer` with live partial transcripts and hands-free listening sessions
+- Streamed Responses API replies through the existing `ChatGptPlanClient` (no API key)
+- Sentence-by-sentence Android `TextToSpeech` with immediate interruption
+- An explicit state machine (Idle, Listening, Processing, Speaking, Interrupted, Error)
+
+After signing in, the app opens the voice screen; **Account** returns to the POC screen.
+Run the unit tests with `gradle :app:testDebugUnitTest`.
+
+See [docs/VOICE_ENGINE.md](docs/VOICE_ENGINE.md) for the architecture, concurrency model, and limitations.
