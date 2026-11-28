@@ -1,0 +1,22 @@
+Open Assistant
+Copyright 2026 Open Assistant contributors
+
+This product includes software adapted from Mika
+(https://github.com/wangzan101/Mika), Copyright 2026 wangzan101,
+licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0):
+
+  - app/src/main/java/ai/openassistant/android/voice/bargein/SpeechOnsetDetector.kt
+    adapted from app/src/main/java/com/wangzan101/mika/voice/cascade/UtteranceDetector.kt
+    and app/src/main/java/com/wangzan101/mika/voice/Pcm16.kt (modified: onset-only,
+    separate echo floor, calibration window, strictness multiplier).
+
+Algorithms (not source code) were also re-implemented from the following projects;
+see docs/research/PHASE1_RESEARCH.md for exact source paths:
+  - Mika (Apache-2.0): post-action UI settle, risk lexicon, accessibility normalisation.
+  - MobileUse, MadeAgents (MIT): trajectory loop detection.
+  - Mobile-Agent-E, X-PLUG (MIT): A/B/C action reflection outcomes, re-plan escalation.
+  - Ghost in the Droid (MIT): skill side-effect and checkpoint vocabulary.
+  - AndroidWorld, Google Research (Apache-2.0): action vocabulary.
+  - mobile-mcp, Mobile Next (Apache-2.0): compact element text format.
+  - OpenClaw (MIT): echo-transcript rejection.

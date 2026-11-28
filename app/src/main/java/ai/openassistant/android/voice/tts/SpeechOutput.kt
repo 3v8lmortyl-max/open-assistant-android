@@ -1,5 +1,7 @@
 package ai.openassistant.android.voice.tts
 
+import kotlinx.coroutines.flow.StateFlow
+
 /**
  * Replaceable text-to-speech boundary.
  *
@@ -22,6 +24,16 @@ interface SpeechOutput {
 
     /** Stop speaking now and drop the queue. Safe to call at any time, from any thread. */
     fun stop()
+
+    /**
+     * Stop speaking now and return the texts that had not finished playing, oldest first (the
+     * utterance that was cut off mid-way is included, so it can be replayed from its start).
+     * Used to resume after a false barge-in.
+     */
+    fun interrupt(): List<String>
+
+    /** True while queued speech is (or is about to be) audible. */
+    val isSpeaking: StateFlow<Boolean>
 
     fun shutdown()
 }

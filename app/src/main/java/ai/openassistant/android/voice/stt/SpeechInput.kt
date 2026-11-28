@@ -44,7 +44,8 @@ enum class SpeechInputError(val transient: Boolean) {
     Server(transient = true),
     Client(transient = true),
     TooManyRequests(transient = true),
-    Audio(transient = false),
+    /** Often transient right after another component released the microphone. */
+    Audio(transient = true),
     PermissionDenied(transient = false),
     Unavailable(transient = false),
     LanguageUnavailable(transient = false),

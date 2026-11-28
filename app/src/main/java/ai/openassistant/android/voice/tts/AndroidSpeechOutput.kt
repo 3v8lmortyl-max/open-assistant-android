@@ -8,6 +8,8 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
@@ -33,9 +35,11 @@ class AndroidSpeechOutput(context: Context) : SpeechOutput {
 
     private val ready = CompletableDeferred<Boolean>()
     private val lock = Any()
-    private val pending = LinkedHashSet<String>() // guarded by lock
+    private val pending = LinkedHashMap<String, String>() // id -> text, insertion-ordered; guarded by lock
     private var failure: String? = null // guarded by lock
     private val pendingCount = MutableStateFlow(0)
+    private val speaking = MutableStateFlow(false)
+    override val isSpeaking: StateFlow<Boolean> = speaking.asStateFlow()
     private val ids = AtomicLong()
     @Volatile private var shutDown = false
 
@@ -72,8 +76,8 @@ class AndroidSpeechOutput(context: Context) : SpeechOutput {
         val first = synchronized(lock) {
             val wasEmpty = pending.isEmpty()
             if (wasEmpty) failure = null
-            pending += id
-            pendingCount.value = pending.size
+            pending[id] = text
+            publish()
             wasEmpty
         }
         if (first) audioManager?.requestAudioFocus(focusRequest)
@@ -90,12 +94,24 @@ class AndroidSpeechOutput(context: Context) : SpeechOutput {
     }
 
     override fun stop() {
-        synchronized(lock) {
-            pending.clear()
-            pendingCount.value = 0
+        interrupt()
+    }
+
+    override fun interrupt(): List<String> {
+        val unfinished = synchronized(lock) {
+            pending.values.toList().also {
+                pending.clear()
+                publish()
+            }
         }
         if (!shutDown) runCatching { tts.stop() }
         audioManager?.abandonAudioFocusRequest(focusRequest)
+        return unfinished
+    }
+
+    private fun publish() { // guarded by lock
+        pendingCount.value = pending.size
+        speaking.value = pending.isNotEmpty()
     }
 
     override fun shutdown() {
@@ -108,9 +124,9 @@ class AndroidSpeechOutput(context: Context) : SpeechOutput {
 
     private fun finished(id: String?, error: String?) {
         val drained = synchronized(lock) {
-            if (id == null || !pending.remove(id)) return
+            if (id == null || pending.remove(id) == null) return
             if (error != null) failure = error
-            pendingCount.value = pending.size
+            publish()
             pending.isEmpty()
         }
         if (drained) audioManager?.abandonAudioFocusRequest(focusRequest)
