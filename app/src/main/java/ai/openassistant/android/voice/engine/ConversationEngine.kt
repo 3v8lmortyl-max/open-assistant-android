@@ -1,5 +1,8 @@
 package ai.openassistant.android.voice.engine
 
+import ai.openassistant.android.voice.bargein.BargeInMonitor
+import ai.openassistant.android.voice.bargein.BargeInSignal
+import ai.openassistant.android.voice.bargein.InterruptionText
 import ai.openassistant.android.voice.model.ChatMessage
 import ai.openassistant.android.voice.model.ConversationModel
 import ai.openassistant.android.voice.model.ConversationModelException
@@ -16,12 +19,27 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+/** Voice barge-in (interrupting the assistant by speaking). */
+data class BargeInConfig(
+    val enabled: Boolean = true,
+    /** Also listen while waiting for the first sentence (nothing is audible yet). */
+    val monitorWhileProcessing: Boolean = true,
+    /** If the recognizer has not confirmed real speech by then, the reply resumes. */
+    val confirmTimeoutMs: Long = 2_500,
+    /** False triggers tolerated per reply before voice interruption is switched off for it. */
+    val maxFalseTriggersPerTurn: Int = 2,
+    /** Detection threshold multiplier applied after each false trigger. */
+    val strictnessStep: Float = 1.5f,
+    /** Minimum letters in a partial transcript to count as real speech. */
+    val minGenuineChars: Int = 3,
+)
 
 data class EngineConfig(
     /** Restarts allowed for transient recognizer errors before giving up with an error. */
@@ -31,20 +49,35 @@ data class EngineConfig(
     /** Throw on an illegal phase transition (tests) instead of ignoring it (production). */
     val strictTransitions: Boolean = false,
     val contextWindow: ConversationContextWindow = ConversationContextWindow(),
+    val bargeIn: BargeInConfig = BargeInConfig(),
+    /** Monotonic clock in ms for interruption metrics. */
+    val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     /** Observer for every accepted phase change (logging, tests). */
     val onTransition: (from: VoicePhase, to: VoicePhase) -> Unit = { _, _ -> },
 )
 
 /**
- * Coordinates speech input → transcription → model streaming → text-to-speech.
+ * Coordinates speech input → transcription → model streaming → text-to-speech, including
+ * interruption by voice.
  *
- * Concurrency model: every input — user commands, recognizer events, model deltas and turn
- * results — is posted to a single command channel and handled one at a time by one
- * coroutine. Handlers are therefore atomic with respect to each other, so there are no data
- * races and no interleavings to reason about. Background work (a listening session, a model
- * turn) runs in child jobs that report back through the same channel tagged with a
- * session/turn id; anything tagged with an id that is no longer current is dropped. That is
- * what prevents duplicate requests and stale callbacks from acting on newer state.
+ * Concurrency model: every input — user commands, recognizer events, barge-in signals, model
+ * deltas and turn results — is posted to a single command channel and handled one at a time by
+ * one coroutine. Handlers are therefore atomic with respect to each other. Background work (a
+ * listening session, a barge-in monitor, a model turn) runs in child jobs that report back
+ * through the same channel tagged with a session/turn id; anything tagged with an id that is no
+ * longer current is dropped. That is what prevents duplicate requests and stale callbacks from
+ * acting on newer state.
+ *
+ * Microphone ownership: at most one of {listening session, barge-in monitor} runs at a time. A
+ * listening session starts only after the monitor job was cancelled *and joined*, and a monitor
+ * starts only after the previous listening job finished, so the platform recognizer and the
+ * monitor's AudioRecord never overlap.
+ *
+ * Voice barge-in ("soft interrupt"): when the monitor hears the user during Processing/Speaking,
+ * speech is silenced immediately ([SpeechGate.hold]) and the recognizer starts, but the model
+ * request keeps streaming. As soon as a partial transcript is real speech (not an echo of the
+ * reply), the request is cancelled and the utterance becomes the next turn. If nothing real is
+ * heard, the reply resumes where it stopped and the monitor becomes stricter.
  *
  * The public API is non-blocking and safe to call from any thread.
  */
@@ -54,6 +87,7 @@ class ConversationEngine(
     private val speechOutput: SpeechOutput,
     private val model: ConversationModel,
     private val config: EngineConfig = EngineConfig(),
+    private val bargeInMonitor: BargeInMonitor? = null,
 ) {
     private val _state = MutableStateFlow(ConversationState())
     val state: StateFlow<ConversationState> = _state.asStateFlow()
@@ -64,13 +98,26 @@ class ConversationEngine(
     private var listenJob: Job? = null
     private var retryJob: Job? = null
     private var turnJob: Job? = null
+    private var monitorJob: Job? = null
+    private var confirmTimeoutJob: Job? = null
     private var sessionCounter = 0L
     private var activeSessionId: Long? = null
     private var sessionHeardReady = false
     private var recognitionRetries = 0
     private var turnCounter = 0L
     private var activeTurnId: Long? = null
+    private var gate: SpeechGate? = null
+    private var pendingBargeIn: PendingBargeIn? = null
+    private var falseTriggers = 0
+    private var strictness = 1f
     private val loop: Job
+
+    private class PendingBargeIn(
+        val turnId: Long,
+        val resumeTo: VoicePhase,
+        var sessionId: Long? = null,
+        var confirmed: Boolean = false,
+    )
 
     init {
         loop = scope.launch {
@@ -96,6 +143,9 @@ class ConversationEngine(
 
     fun setHandsFree(enabled: Boolean) = post(Command.SetHandsFree(enabled))
 
+    /** Enables or disables interrupting the assistant by speaking. */
+    fun setVoiceInterrupt(enabled: Boolean) = post(Command.SetVoiceInterrupt(enabled))
+
     fun clearConversation() = post(Command.Clear)
 
     /** Reports that RECORD_AUDIO was denied by the user. */
@@ -112,6 +162,8 @@ class ConversationEngine(
         loop.cancel()
         listenJob?.cancel()
         retryJob?.cancel()
+        monitorJob?.cancel()
+        confirmTimeoutJob?.cancel()
         turnJob?.cancel()
         speechOutput.stop()
         speechOutput.shutdown()
@@ -134,6 +186,7 @@ class ConversationEngine(
             Command.FinishListening -> onFinishListening()
             Command.Stop -> onStop()
             Command.PermissionDenied -> {
+                clearPendingBargeIn()
                 endListeningSession()
                 cancelTurn()
                 fail(VoiceError(VoiceError.Kind.MicrophonePermission, "Microphone permission is required to talk to the assistant."))
@@ -147,10 +200,13 @@ class ConversationEngine(
                 if (phase != VoicePhase.Idle) transition(VoicePhase.Idle) { it.copy(error = null) }
             }
             is Command.SetHandsFree -> _state.update { it.copy(handsFree = command.enabled) }
+            is Command.SetVoiceInterrupt -> onSetVoiceInterrupt(command.enabled)
             is Command.Speech -> onSpeechEvent(command.sessionId, command.event)
             is Command.SessionEnded -> if (command.sessionId == activeSessionId && phase == VoicePhase.Listening) {
                 // The recognizer finished without a result.
-                onRecognitionError(SpeechInputError.NoMatch)
+                val pending = pendingBargeIn
+                if (pending != null) onBargeInRecognitionEnded(pending, SpeechInputError.NoMatch)
+                else onRecognitionError(SpeechInputError.NoMatch)
             }
             is Command.RetryListening -> if (command.sessionId == activeSessionId && phase == VoicePhase.Listening) {
                 beginListeningSession()
@@ -162,6 +218,11 @@ class ConversationEngine(
                 transition(VoicePhase.Speaking)
             }
             is Command.TurnFinished -> if (command.turnId == activeTurnId) onTurnFinished(command)
+            is Command.BargeIn -> onBargeInSignal(command.turnId, command.signal)
+            is Command.BargeInTimeout -> {
+                val pending = pendingBargeIn
+                if (pending != null && !pending.confirmed && pending.sessionId == command.sessionId) rejectBargeIn(pending)
+            }
         }
     }
 
@@ -188,6 +249,10 @@ class ConversationEngine(
     private suspend fun onStop() {
         when (phase) {
             VoicePhase.Listening -> {
+                if (pendingBargeIn != null) {
+                    clearPendingBargeIn()
+                    cancelTurn()
+                }
                 endListeningSession()
                 transition(VoicePhase.Idle)
             }
@@ -199,11 +264,24 @@ class ConversationEngine(
         }
     }
 
+    private fun onSetVoiceInterrupt(enabled: Boolean) {
+        _state.update { it.copy(voiceInterruptEnabled = enabled) }
+        val turnId = activeTurnId
+        if (!enabled) {
+            monitorJob?.cancel()
+        } else if (turnId != null && pendingBargeIn == null && (phase == VoicePhase.Processing || phase == VoicePhase.Speaking)) {
+            startMonitor(turnId)
+        }
+    }
+
     // --- Listening ---
 
     private suspend fun beginListeningSession() {
         retryJob?.cancel()
         retryJob = null
+        // Microphone hand-off: the monitor's AudioRecord must be fully released first.
+        monitorJob?.cancelAndJoin()
+        monitorJob = null
         listenJob?.cancelAndJoin()
         val sessionId = ++sessionCounter
         activeSessionId = sessionId
@@ -221,22 +299,24 @@ class ConversationEngine(
         }
     }
 
+    /** Stops the recognizer. The job reference is kept so the next mic owner can join it. */
     private fun endListeningSession() {
         activeSessionId = null
         retryJob?.cancel()
         retryJob = null
         listenJob?.cancel()
-        listenJob = null
         _state.update { it.copy(inputLevel = 0f) }
     }
 
     private suspend fun onSpeechEvent(sessionId: Long, event: SpeechInputEvent) {
         if (sessionId != activeSessionId || phase != VoicePhase.Listening) return // stale
+        if (event is SpeechInputEvent.ReadyForSpeech) sessionHeardReady = true
+        if (event is SpeechInputEvent.LevelChanged) {
+            _state.update { it.copy(inputLevel = ((event.rmsDb + 2f) / 12f).coerceIn(0f, 1f)) }
+            return
+        }
+        pendingBargeIn?.let { return onBargeInSpeechEvent(it, event) }
         when (event) {
-            SpeechInputEvent.ReadyForSpeech -> sessionHeardReady = true
-            SpeechInputEvent.SpeechStarted, SpeechInputEvent.SpeechEnded -> Unit
-            is SpeechInputEvent.LevelChanged ->
-                _state.update { it.copy(inputLevel = ((event.rmsDb + 2f) / 12f).coerceIn(0f, 1f)) }
             is SpeechInputEvent.PartialResult ->
                 _state.update { it.copy(partialTranscript = event.text) }
             is SpeechInputEvent.FinalResult -> {
@@ -251,6 +331,7 @@ class ConversationEngine(
                 }
             }
             is SpeechInputEvent.Failed -> onRecognitionError(event.error)
+            else -> Unit
         }
     }
 
@@ -277,7 +358,6 @@ class ConversationEngine(
                     recognitionRetries++
                     val wait = config.recognitionRetryDelayMs * recognitionRetries
                     listenJob?.cancel()
-                    listenJob = null
                     retryJob?.cancel()
                     // A fresh id: anything still queued from the failed session is now stale.
                     val retryId = ++sessionCounter
@@ -298,34 +378,177 @@ class ConversationEngine(
         }
     }
 
+    // --- Voice barge-in ---
+
+    private fun bargeInAllowed(): Boolean {
+        val s = _state.value
+        return config.bargeIn.enabled && bargeInMonitor != null && s.voiceInterruptEnabled &&
+            falseTriggers < config.bargeIn.maxFalseTriggersPerTurn
+    }
+
+    private fun startMonitor(turnId: Long) {
+        if (!bargeInAllowed()) return
+        val monitor = bargeInMonitor ?: return
+        val previousListen = listenJob
+        val previousMonitor = monitorJob
+        val level = strictness
+        monitorJob = scope.launch {
+            // Never open the mic while the recognizer (or an older monitor) may still hold it.
+            previousMonitor?.cancelAndJoin()
+            previousListen?.join()
+            monitor.monitor(speechOutput.isSpeaking, level).collect { signal ->
+                commands.send(Command.BargeIn(turnId, signal))
+            }
+        }
+    }
+
+    private suspend fun onBargeInSignal(turnId: Long, signal: BargeInSignal) {
+        if (turnId != activeTurnId || pendingBargeIn != null) return // stale
+        when (signal) {
+            is BargeInSignal.Unavailable -> _state.update { it.copy(voiceInterruptAvailable = false) }
+            is BargeInSignal.UserSpeech -> {
+                val current = phase
+                if (current != VoicePhase.Processing && current != VoicePhase.Speaking) return
+                if (current == VoicePhase.Processing && !config.bargeIn.monitorWhileProcessing) return
+                val g = gate ?: return
+                val detectedAt = config.clock()
+                g.hold() // Silence first; everything else can wait.
+                val stoppedAt = config.clock()
+                monitorJob?.cancel()
+                val pending = PendingBargeIn(turnId, resumeTo = current)
+                pendingBargeIn = pending
+                _state.update { it.copy(lastInterruption = InterruptionMetrics(detectedAt, stoppedAt)) }
+                transition(VoicePhase.Interrupted)
+                recognitionRetries = 0
+                transition(VoicePhase.Listening) { it.copy(error = null) }
+                beginListeningSession()
+                val sessionId = activeSessionId
+                pending.sessionId = sessionId
+                confirmTimeoutJob?.cancel()
+                confirmTimeoutJob = scope.launch {
+                    delay(config.bargeIn.confirmTimeoutMs)
+                    if (sessionId != null) commands.send(Command.BargeInTimeout(sessionId))
+                }
+            }
+        }
+    }
+
+    private suspend fun onBargeInSpeechEvent(pending: PendingBargeIn, event: SpeechInputEvent) {
+        when (event) {
+            is SpeechInputEvent.PartialResult -> {
+                _state.update { it.copy(partialTranscript = event.text) }
+                if (!pending.confirmed && isGenuine(event.text)) confirmBargeIn(pending)
+            }
+            is SpeechInputEvent.FinalResult -> {
+                val text = event.text.trim().ifEmpty { _state.value.partialTranscript.trim() }
+                if (!pending.confirmed && !isGenuine(text)) {
+                    rejectBargeIn(pending)
+                    return
+                }
+                if (!pending.confirmed) confirmBargeIn(pending)
+                clearPendingBargeIn()
+                endListeningSession()
+                if (InterruptionText.isOnlyStopPhrase(text)) {
+                    // "Stop" alone: the reply is cancelled and nothing new is asked.
+                    transition(VoicePhase.Idle) { it.copy(partialTranscript = "") }
+                } else {
+                    startTurn(text)
+                    _state.update { s ->
+                        s.copy(lastInterruption = s.lastInterruption?.copy(newTurnStartedAtMs = config.clock()))
+                    }
+                }
+            }
+            is SpeechInputEvent.Failed -> onBargeInRecognitionEnded(pending, event.error)
+            else -> Unit
+        }
+    }
+
+    private fun onBargeInRecognitionEnded(pending: PendingBargeIn, error: SpeechInputError) {
+        if (!pending.confirmed) {
+            rejectBargeIn(pending)
+        } else {
+            clearPendingBargeIn()
+            onRecognitionError(error)
+        }
+    }
+
+    private fun isGenuine(text: String): Boolean =
+        InterruptionText.isGenuine(text, _state.value.responseText, config.bargeIn.minGenuineChars)
+
+    /** Real user speech: cancel the reply now; the utterance continues into the next turn. */
+    private suspend fun confirmBargeIn(pending: PendingBargeIn) {
+        pending.confirmed = true
+        confirmTimeoutJob?.cancel()
+        cancelTurn()
+        val confirmedAt = config.clock()
+        _state.update { s -> s.copy(lastInterruption = s.lastInterruption?.copy(confirmedAtMs = confirmedAt)) }
+    }
+
+    /** False trigger: resume the reply where it stopped and listen more strictly. */
+    private fun rejectBargeIn(pending: PendingBargeIn) {
+        clearPendingBargeIn()
+        endListeningSession()
+        falseTriggers++
+        strictness *= config.bargeIn.strictnessStep
+        _state.update { s ->
+            s.copy(
+                partialTranscript = "",
+                lastInterruption = s.lastInterruption?.copy(falseTrigger = true),
+                voiceInterruptAvailable = falseTriggers < config.bargeIn.maxFalseTriggersPerTurn,
+            )
+        }
+        if (activeTurnId != pending.turnId) {
+            transition(VoicePhase.Idle)
+            return
+        }
+        val resumedSpeech = gate?.resume() ?: false
+        val to = if (pending.resumeTo == VoicePhase.Speaking || resumedSpeech) VoicePhase.Speaking else VoicePhase.Processing
+        transition(to)
+        startMonitor(pending.turnId)
+    }
+
+    private fun clearPendingBargeIn() {
+        pendingBargeIn = null
+        confirmTimeoutJob?.cancel()
+        confirmTimeoutJob = null
+    }
+
     // --- Model turn ---
 
     private fun startTurn(userText: String) {
         if (activeTurnId != null) return // A turn is already in flight.
         recognitionRetries = 0
+        falseTriggers = 0
+        strictness = 1f
         val turnId = ++turnCounter
         activeTurnId = turnId
         val messages = config.contextWindow.buildRequest(_state.value.turns, userText)
         transition(VoicePhase.Processing) {
-            it.copy(pendingUserText = userText, partialTranscript = "", responseText = "", inputLevel = 0f)
+            it.copy(
+                pendingUserText = userText,
+                partialTranscript = "",
+                responseText = "",
+                inputLevel = 0f,
+                voiceInterruptAvailable = true,
+            )
         }
-        turnJob = scope.launch { runTurn(turnId, messages) }
+        val turnGate = SpeechGate(speechOutput)
+        gate = turnGate
+        turnJob = scope.launch { runTurn(turnId, messages, turnGate) }
+        startMonitor(turnId)
     }
 
-    private suspend fun runTurn(turnId: Long, messages: List<ChatMessage>) {
+    private suspend fun runTurn(turnId: Long, messages: List<ChatMessage>, turnGate: SpeechGate) {
         val chunker = SentenceChunker()
         val text = StringBuilder()
         var speechAvailable: Boolean? = null
-        var spokeAnything = false
 
         suspend fun speak(chunks: List<String>) {
             if (chunks.isEmpty()) return
             if (speechAvailable == null) speechAvailable = speechOutput.awaitReady()
             if (speechAvailable != true) return
-            for (chunk in chunks) speechOutput.enqueue(chunk)
-            if (!spokeAnything) {
-                spokeAnything = true
-                commands.send(Command.SpeakingStarted(turnId))
+            for (chunk in chunks) {
+                if (turnGate.speak(chunk)) commands.send(Command.SpeakingStarted(turnId))
             }
         }
 
@@ -339,7 +562,8 @@ class ConversationEngine(
             if (text.isBlank()) {
                 throw ConversationModelException("The assistant returned an empty response.", ConversationModelException.Kind.Server)
             }
-            if (spokeAnything) speechOutput.awaitDrained()
+            // Waits through any barge-in hold: a held turn cannot complete.
+            turnGate.awaitFinished()
             val outcome = if (speechAvailable == false) {
                 TurnOutcome.SpeechUnavailable(text.toString())
             } else {
@@ -362,8 +586,10 @@ class ConversationEngine(
     private suspend fun cancelTurn() {
         val hadTurn = activeTurnId != null
         activeTurnId = null
+        monitorJob?.cancel()
         turnJob?.cancelAndJoin()
         turnJob = null
+        gate = null
         speechOutput.stop()
         if (!hadTurn) return
         val current = _state.value
@@ -384,7 +610,31 @@ class ConversationEngine(
     private suspend fun onTurnFinished(command: Command.TurnFinished) {
         activeTurnId = null
         turnJob = null
+        gate = null
+        monitorJob?.cancel()
         val user = _state.value.pendingUserText.orEmpty()
+
+        val pending = pendingBargeIn
+        if (pending != null && pending.turnId == command.turnId) {
+            // The reply failed while the user was talking over it: keep what was shown, drop the
+            // error and let the user's utterance become the next turn.
+            val partial = when (val outcome = command.outcome) {
+                is TurnOutcome.Failed -> outcome.partialText
+                is TurnOutcome.Completed -> outcome.text
+                is TurnOutcome.SpeechUnavailable -> outcome.text
+            }.ifBlank { _state.value.responseText }
+            pending.confirmed = true
+            confirmTimeoutJob?.cancel()
+            _state.update {
+                it.copy(
+                    turns = if (partial.isNotBlank()) it.turns + ChatTurn(user, partial, interrupted = true) else it.turns,
+                    pendingUserText = null,
+                    responseText = "",
+                )
+            }
+            return
+        }
+
         when (val outcome = command.outcome) {
             is TurnOutcome.Completed -> {
                 _state.update {
@@ -473,11 +723,14 @@ class ConversationEngine(
         data object PermissionDenied : Command
         data object DismissError : Command
         data class SetHandsFree(val enabled: Boolean) : Command
+        data class SetVoiceInterrupt(val enabled: Boolean) : Command
         data class Speech(val sessionId: Long, val event: SpeechInputEvent) : Command
         data class SessionEnded(val sessionId: Long) : Command
         data class RetryListening(val sessionId: Long) : Command
         data class ResponseDelta(val turnId: Long, val fullText: String) : Command
         data class SpeakingStarted(val turnId: Long) : Command
         data class TurnFinished(val turnId: Long, val outcome: TurnOutcome) : Command
+        data class BargeIn(val turnId: Long, val signal: BargeInSignal) : Command
+        data class BargeInTimeout(val sessionId: Long) : Command
     }
 }

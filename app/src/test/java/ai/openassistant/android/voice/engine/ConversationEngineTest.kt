@@ -132,7 +132,9 @@ class ConversationEngineTest {
         assertTrue(VoicePhase.Idle.canTransitionTo(VoicePhase.Listening))
         assertFalse(VoicePhase.Idle.canTransitionTo(VoicePhase.Speaking))
         assertFalse(VoicePhase.Idle.canTransitionTo(VoicePhase.Processing))
-        assertFalse(VoicePhase.Listening.canTransitionTo(VoicePhase.Speaking))
+        // Listening -> Speaking is legal only as the resume after a false voice barge-in.
+        assertTrue(VoicePhase.Listening.canTransitionTo(VoicePhase.Speaking))
+        assertFalse(VoicePhase.Idle.canTransitionTo(VoicePhase.Interrupted))
         assertFalse(VoicePhase.Interrupted.canTransitionTo(VoicePhase.Speaking))
         assertFalse(VoicePhase.Error.canTransitionTo(VoicePhase.Processing))
         assertTrue(VoicePhase.Speaking.canTransitionTo(VoicePhase.Interrupted))
@@ -195,14 +197,14 @@ class ConversationEngineTest {
             model.stream("Gravity pulls masses together. ", "It also bends")
             runCurrent()
             assertEquals(VoicePhase.Speaking, phase)
-            assertTrue(output.isSpeaking)
+            assertTrue(output.speakingNow)
             val stopsBefore = output.stopCount
 
             engine.stop(); runCurrent()
 
             assertEquals(VoicePhase.Interrupted, phase)
             assertTrue(output.stopCount > stopsBefore)
-            assertFalse(output.isSpeaking)
+            assertFalse(output.speakingNow)
             assertTrue(model.last.cancelled)
             assertEquals(
                 listOf(ChatTurn("explain gravity", "Gravity pulls masses together. It also bends", interrupted = true)),
@@ -227,7 +229,7 @@ class ConversationEngineTest {
 
             assertEquals(VoicePhase.Listening, phase)
             assertTrue(model.last.cancelled)
-            assertFalse(output.isSpeaking)
+            assertFalse(output.speakingNow)
             assertEquals(2, input.sessions.size)
             assertTrue(transitions.containsAll(listOf(VoicePhase.Speaking to VoicePhase.Interrupted, VoicePhase.Interrupted to VoicePhase.Listening)))
 

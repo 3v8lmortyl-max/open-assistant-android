@@ -20,7 +20,10 @@ enum class VoicePhase {
     /** The response is streaming and/or being spoken through text-to-speech. */
     Speaking,
 
-    /** The user stopped an in-flight request or reply. Resting state until the next action. */
+    /**
+     * The user stopped an in-flight request or reply. Resting state after a tap on Stop; passed
+     * through on the way to [Listening] when the user interrupts by voice or by tapping the mic.
+     */
     Interrupted,
 
     /** Something failed. Resting state; the user can retry by listening again. */
@@ -35,7 +38,8 @@ enum class VoicePhase {
         private val allowedTransitions: Map<VoicePhase, Set<VoicePhase>> = mapOf(
             Idle to setOf(Listening, Error),
             // Listening -> Listening is a controlled restart after a transient recognizer error.
-            Listening to setOf(Listening, Processing, Idle, Error),
+            // Listening -> Speaking/Processing resumes a reply after a false voice barge-in.
+            Listening to setOf(Listening, Processing, Speaking, Idle, Error),
             // Processing -> Idle/Listening happens when the reply had nothing speakable.
             Processing to setOf(Speaking, Interrupted, Error, Idle, Listening),
             // Speaking -> Listening is the hands-free continuation of a session.

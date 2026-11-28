@@ -35,4 +35,26 @@ data class ConversationState(
     val handsFree: Boolean = true,
     /** Normalised microphone level in 0..1 while listening. */
     val inputLevel: Float = 0f,
+    /** User setting: allow interrupting the assistant by speaking. */
+    val voiceInterruptEnabled: Boolean = true,
+    /** False when the current reply cannot be interrupted by voice (mic busy, too many false triggers). */
+    val voiceInterruptAvailable: Boolean = true,
+    /** Timing of the most recent voice interruption, for diagnostics. */
+    val lastInterruption: InterruptionMetrics? = null,
 )
+
+/**
+ * Timestamps (engine clock, ms) of one voice interruption: detection → speech silenced →
+ * model request cancelled (confirmed) → new request started. [falseTrigger] means the
+ * recognizer heard nothing real and the reply resumed.
+ */
+data class InterruptionMetrics(
+    val detectedAtMs: Long,
+    val speechStoppedAtMs: Long,
+    val confirmedAtMs: Long? = null,
+    val newTurnStartedAtMs: Long? = null,
+    val falseTrigger: Boolean = false,
+) {
+    val stopLatencyMs: Long get() = speechStoppedAtMs - detectedAtMs
+    val cancelLatencyMs: Long? get() = confirmedAtMs?.minus(detectedAtMs)
+}

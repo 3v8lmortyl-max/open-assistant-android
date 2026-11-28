@@ -1,5 +1,7 @@
 package ai.openassistant.android.voice.engine
 
+import ai.openassistant.android.voice.bargein.BargeInMonitor
+import ai.openassistant.android.voice.bargein.BargeInSignal
 import ai.openassistant.android.voice.model.ChatMessage
 import ai.openassistant.android.voice.model.ConversationModel
 import ai.openassistant.android.voice.stt.SpeechInput
@@ -10,10 +12,32 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 
-class FakeSpeechInput : SpeechInput {
+/** Records microphone ownership across fakes so tests can assert there is never more than one. */
+class MicLedger {
+    var open = 0
+        private set
+    var maxConcurrent = 0
+        private set
+    var totalOpened = 0
+        private set
+
+    fun acquire() {
+        open++
+        totalOpened++
+        maxConcurrent = maxOf(maxConcurrent, open)
+    }
+
+    fun release() {
+        open--
+    }
+}
+
+class FakeSpeechInput(private val mic: MicLedger = MicLedger()) : SpeechInput {
     class Session {
         val events = Channel<SpeechInputEvent>(Channel.UNLIMITED)
         var cancelled = false
@@ -30,6 +54,7 @@ class FakeSpeechInput : SpeechInput {
     override fun listen(): Flow<SpeechInputEvent> = flow {
         val session = Session()
         sessions += session
+        mic.acquire()
         try {
             for (event in session.events) {
                 emit(event)
@@ -39,6 +64,8 @@ class FakeSpeechInput : SpeechInput {
         } catch (e: CancellationException) {
             session.cancelled = true
             throw e
+        } finally {
+            mic.release()
         }
     }
 
@@ -62,15 +89,22 @@ class FakeSpeechOutput(
 ) : SpeechOutput {
     val spoken = mutableListOf<String>()
     var stopCount = 0
+    var interruptCount = 0
     var shutDown = false
     var failDrainWith: String? = null
+    private val pendingTexts = mutableListOf<String>()
     private val pending = MutableStateFlow(0)
+    private val speaking = MutableStateFlow(false)
+    override val isSpeaking: StateFlow<Boolean> = speaking.asStateFlow()
 
     override suspend fun awaitReady(): Boolean = available
 
     override fun enqueue(text: String) {
         spoken += text
-        if (!autoDrain) pending.value += 1
+        if (!autoDrain) {
+            pendingTexts += text
+            publish()
+        }
     }
 
     override suspend fun awaitDrained() {
@@ -78,19 +112,74 @@ class FakeSpeechOutput(
         failDrainWith?.let { throw SpeechOutputException(it) }
     }
 
+    /** Plays everything queued to the end. */
     fun finishSpeaking() {
-        pending.value = 0
+        pendingTexts.clear()
+        publish()
     }
 
-    val isSpeaking: Boolean get() = pending.value > 0
+    /** Plays only the oldest queued utterance to the end. */
+    fun finishOne() {
+        if (pendingTexts.isNotEmpty()) pendingTexts.removeAt(0)
+        publish()
+    }
+
+    val speakingNow: Boolean get() = pending.value > 0
+    val queued: List<String> get() = pendingTexts.toList()
 
     override fun stop() {
         stopCount++
-        pending.value = 0
+        pendingTexts.clear()
+        publish()
+    }
+
+    override fun interrupt(): List<String> {
+        interruptCount++
+        return pendingTexts.toList().also {
+            pendingTexts.clear()
+            publish()
+        }
+    }
+
+    private fun publish() {
+        pending.value = pendingTexts.size
+        speaking.value = pendingTexts.isNotEmpty()
     }
 
     override fun shutdown() {
         shutDown = true
+    }
+}
+
+class FakeBargeInMonitor(private val mic: MicLedger) : BargeInMonitor {
+    class Session(val strictness: Float, val audible: StateFlow<Boolean>) {
+        val signals = Channel<BargeInSignal>(Channel.UNLIMITED)
+        var cancelled = false
+    }
+
+    val sessions = mutableListOf<Session>()
+    val active: Session? get() = sessions.lastOrNull()?.takeIf { !it.cancelled }
+    var unavailable = false
+
+    override fun monitor(assistantAudible: StateFlow<Boolean>, strictness: Float): Flow<BargeInSignal> = flow {
+        if (unavailable) {
+            emit(BargeInSignal.Unavailable("test"))
+            return@flow
+        }
+        val session = Session(strictness, assistantAudible)
+        sessions += session
+        mic.acquire()
+        try {
+            for (signal in session.signals) emit(signal)
+        } finally {
+            session.cancelled = true
+            mic.release()
+        }
+    }
+
+    /** Simulates the user starting to talk. */
+    fun userSpeaks() {
+        checkNotNull(active) { "barge-in monitor is not running" }.signals.trySend(BargeInSignal.UserSpeech(0.2f))
     }
 }
 
