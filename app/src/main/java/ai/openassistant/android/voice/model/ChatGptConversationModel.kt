@@ -6,6 +6,9 @@ import ai.openassistant.android.ChatGptStreamException
 import ai.openassistant.android.ResponseInputMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,6 +25,11 @@ class ChatGptConversationModel(
     private val modelLock = Mutex()
     @Volatile private var modelSlug: String? = null
     @Volatile private var instructionsRejected = false
+    private val _servedModel = MutableStateFlow<String?>(null)
+
+    /** The model the server reported for the latest response — not the model's self-description. */
+    val servedModel: StateFlow<String?> = _servedModel.asStateFlow()
+    private val recordModel: (String) -> Unit = { _servedModel.value = it }
 
     override suspend fun warmUp() {
         runCatching { resolveModel() }
@@ -33,7 +41,7 @@ class ChatGptConversationModel(
             val slug = resolveModel()
             var emitted = false
             try {
-                client.streamResponse(slug, input, instructions.takeUnless { instructionsRejected })
+                client.streamResponse(slug, input, instructions.takeUnless { instructionsRejected }, recordModel)
                     .collect { emitted = true; emit(it) }
             } catch (e: ChatGptHttpException) {
                 // `instructions` is part of the Responses API, but if this account's plan path
@@ -42,7 +50,7 @@ class ChatGptConversationModel(
                     e.message?.contains("instructions", ignoreCase = true) != true
                 ) throw e
                 instructionsRejected = true
-                client.streamResponse(slug, input, null).collect { emit(it) }
+                client.streamResponse(slug, input, null, recordModel).collect { emit(it) }
             }
         } catch (e: CancellationException) {
             throw e

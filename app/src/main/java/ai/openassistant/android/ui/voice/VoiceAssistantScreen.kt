@@ -78,6 +78,7 @@ fun VoiceAssistantScreen(
     viewModel: VoiceViewModel = viewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val servedModel by viewModel.servedModel.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var permanentlyDenied by rememberSaveable { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -102,10 +103,12 @@ fun VoiceAssistantScreen(
 
     VoiceAssistantContent(
         state = state,
+        servedModel = servedModel,
         permanentlyDenied = permanentlyDenied,
         onMic = requestMic,
         onStop = viewModel::stop,
         onHandsFreeChange = viewModel::setHandsFree,
+        onVoiceInterruptChange = viewModel::setVoiceInterrupt,
         onClear = viewModel::clearConversation,
         onDismissError = viewModel::dismissError,
         onOpenAccount = onOpenAccount,
@@ -120,10 +123,12 @@ fun VoiceAssistantScreen(
 @Composable
 private fun VoiceAssistantContent(
     state: ConversationState,
+    servedModel: String?,
     permanentlyDenied: Boolean,
     onMic: () -> Unit,
     onStop: () -> Unit,
     onHandsFreeChange: (Boolean) -> Unit,
+    onVoiceInterruptChange: (Boolean) -> Unit,
     onClear: () -> Unit,
     onDismissError: () -> Unit,
     onOpenAccount: () -> Unit,
@@ -138,7 +143,7 @@ private fun VoiceAssistantContent(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Open Assistant", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "Using ChatGPT plan",
+                        "Using ChatGPT plan" + (servedModel?.let { " · $it" } ?: ""),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -168,6 +173,14 @@ private fun VoiceAssistantContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
+            interruptionText(state)?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -179,8 +192,10 @@ private fun VoiceAssistantContent(
                     Text("Hands-free", style = MaterialTheme.typography.labelSmall)
                 }
                 MicButton(phase = state.phase, level = state.inputLevel, onClick = onMic)
-                Box(modifier = Modifier.width(96.dp), contentAlignment = Alignment.Center) {
+                Column(modifier = Modifier.width(96.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     FilledTonalButton(onClick = onStop, enabled = state.phase.isActive) { Text("Stop") }
+                    Switch(checked = state.voiceInterruptEnabled, onCheckedChange = onVoiceInterruptChange)
+                    Text("Voice interrupt", style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
@@ -330,6 +345,19 @@ private fun statusText(state: ConversationState): String = when (state.phase) {
     VoicePhase.Speaking -> "Speaking…"
     VoicePhase.Interrupted -> "Interrupted"
     VoicePhase.Error -> "Something went wrong"
+}
+
+private fun interruptionText(state: ConversationState): String? {
+    if (state.voiceInterruptEnabled && !state.voiceInterruptAvailable && state.phase.isActive) {
+        return "Voice interrupt paused for this reply — tap the mic to interrupt"
+    }
+    val m = state.lastInterruption ?: return null
+    return if (m.falseTrigger) {
+        "Last interruption: no speech heard, reply resumed"
+    } else {
+        "Last interruption: speech stopped in ${m.stopLatencyMs} ms" +
+            (m.cancelLatencyMs?.let { ", request cancelled after $it ms" } ?: "")
+    }
 }
 
 private fun Context.hasMicPermission(): Boolean =

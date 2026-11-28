@@ -54,8 +54,16 @@ class ResponsesStreamTest {
             ResponsesStreamEvent.TextDelta("Hel"),
             ResponsesStream.parseLine("""data: {"type":"response.output_text.delta","delta":"Hel"}"""),
         )
-        assertEquals(ResponsesStreamEvent.Completed, ResponsesStream.parseLine("""data: {"type":"response.completed","response":{}}"""))
-        assertEquals(ResponsesStreamEvent.Completed, ResponsesStream.parseLine("""data: {"type":"response.incomplete"}"""))
+        assertEquals(ResponsesStreamEvent.Completed(null), ResponsesStream.parseLine("""data: {"type":"response.completed","response":{}}"""))
+        assertEquals(ResponsesStreamEvent.Completed(null), ResponsesStream.parseLine("""data: {"type":"response.incomplete"}"""))
+        assertEquals(
+            ResponsesStreamEvent.Completed("gpt-6-luna-2026-10"),
+            ResponsesStream.parseLine("""data: {"type":"response.completed","response":{"model":"gpt-6-luna-2026-10"}}"""),
+        )
+        assertEquals(
+            ResponsesStreamEvent.Started("gpt-6-luna-2026-10"),
+            ResponsesStream.parseLine("""data: {"type":"response.created","response":{"model":"gpt-6-luna-2026-10"}}"""),
+        )
         assertEquals(
             ResponsesStreamEvent.Failed("quota"),
             ResponsesStream.parseLine("""data: {"type":"error","error":{"message":"quota"}}"""),
@@ -72,7 +80,7 @@ class ResponsesStreamTest {
         assertNull(ResponsesStream.parseLine(""))
         assertNull(ResponsesStream.parseLine("data: [DONE]"))
         assertNull(ResponsesStream.parseLine("data: not json"))
-        assertNull(ResponsesStream.parseLine("""data: {"type":"response.created"}"""))
+        assertNull(ResponsesStream.parseLine("""data: {"type":"response.in_progress"}"""))
         assertNull(ResponsesStream.parseLine("""data: {"type":"response.output_text.delta","delta":""}"""))
     }
 }

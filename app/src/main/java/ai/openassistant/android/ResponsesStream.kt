@@ -15,7 +15,9 @@ class ChatGptStreamException(message: String) : IllegalStateException(message)
 
 internal sealed interface ResponsesStreamEvent {
     data class TextDelta(val text: String) : ResponsesStreamEvent
-    data object Completed : ResponsesStreamEvent
+    /** [model] is the model that actually served the request, from the response metadata. */
+    data class Completed(val model: String? = null) : ResponsesStreamEvent
+    data class Started(val model: String?) : ResponsesStreamEvent
     data class Failed(val message: String) : ResponsesStreamEvent
 }
 
@@ -49,7 +51,8 @@ internal object ResponsesStream {
         return when (event.optString("type")) {
             "response.output_text.delta" -> event.optString("delta").takeIf { it.isNotEmpty() }
                 ?.let { ResponsesStreamEvent.TextDelta(it) }
-            "response.completed", "response.incomplete" -> ResponsesStreamEvent.Completed
+            "response.created" -> ResponsesStreamEvent.Started(event.servedModel())
+            "response.completed", "response.incomplete" -> ResponsesStreamEvent.Completed(event.servedModel())
             "response.failed" -> ResponsesStreamEvent.Failed(
                 event.optJSONObject("response")?.optJSONObject("error")?.optString("message")
                     ?.takeIf { it.isNotBlank() } ?: "The response failed."
@@ -62,4 +65,7 @@ internal object ResponsesStream {
             else -> null
         }
     }
+
+    private fun JSONObject.servedModel(): String? =
+        optJSONObject("response")?.optString("model")?.takeIf { it.isNotBlank() }
 }

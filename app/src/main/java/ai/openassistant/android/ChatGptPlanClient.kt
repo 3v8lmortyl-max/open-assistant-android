@@ -211,6 +211,8 @@ class ChatGptPlanClient(context: Context) {
         model: String,
         input: List<ResponseInputMessage>,
         instructions: String? = null,
+        /** Called with the model the server reports as serving the request (response metadata). */
+        onServedModel: ((String) -> Unit)? = null,
     ): Flow<String> = callbackFlow {
         val token = withContext(Dispatchers.IO) { vault.accessToken() }
             ?: throw IllegalStateException("Connect ChatGPT first.")
@@ -234,7 +236,11 @@ class ChatGptPlanClient(context: Context) {
                         val line = source.readUtf8Line() ?: break
                         when (val event = ResponsesStream.parseLine(line)) {
                             is ResponsesStreamEvent.TextDelta -> send(event.text)
-                            ResponsesStreamEvent.Completed -> completed = true
+                            is ResponsesStreamEvent.Started -> event.model?.let { onServedModel?.invoke(it) }
+                            is ResponsesStreamEvent.Completed -> {
+                                event.model?.let { onServedModel?.invoke(it) }
+                                completed = true
+                            }
                             is ResponsesStreamEvent.Failed -> throw ChatGptStreamException(event.message)
                             null -> Unit
                         }

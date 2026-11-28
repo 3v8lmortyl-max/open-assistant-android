@@ -1,6 +1,7 @@
 package ai.openassistant.android.ui.voice
 
 import ai.openassistant.android.ChatGptPlanClient
+import ai.openassistant.android.voice.bargein.AudioRecordBargeInMonitor
 import ai.openassistant.android.voice.engine.ConversationEngine
 import ai.openassistant.android.voice.engine.ConversationState
 import ai.openassistant.android.voice.model.ChatGptConversationModel
@@ -23,9 +24,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         speechInput = AndroidSpeechInput(application),
         speechOutput = AndroidSpeechOutput(application),
         model = model,
+        bargeInMonitor = AudioRecordBargeInMonitor(application),
     )
 
     val state: StateFlow<ConversationState> = engine.state
+
+    /** Model id from API response metadata (null until the first response). */
+    val servedModel: StateFlow<String?> = model.servedModel
 
     init {
         viewModelScope.launch { model.warmUp() }
@@ -42,6 +47,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun stop() = engine.stop()
 
     fun setHandsFree(enabled: Boolean) = engine.setHandsFree(enabled)
+
+    fun setVoiceInterrupt(enabled: Boolean) = engine.setVoiceInterrupt(enabled)
 
     fun clearConversation() = engine.clearConversation()
 
