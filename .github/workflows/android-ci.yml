@@ -26,3 +26,9 @@ jobs:
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - name: Assemble debug APK
         run: gradle --no-daemon :app:assembleDebug
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-assistant-auth-poc-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
