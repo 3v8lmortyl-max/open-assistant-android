@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">Open Assistant agent</string>
+    <string name="accessibility_service_summary">Lets Open Assistant read the screen and tap, type and scroll for tasks you start.</string>
+    <string name="accessibility_service_description">When you start a task in Open Assistant, this service reads what is on your screen (text, buttons and their positions) and performs taps, scrolling, typing and navigation to complete it. Screen content is sent to your connected ChatGPT account only while a task you started is running, and only as text. Passwords are never read or typed. Sending messages, payments, purchases and deleting data always ask for your confirmation first. A banner with Stop and Take over is shown whenever the assistant is in control. The service does nothing when no task is running, and you can turn it off at any time in Settings.</string>
+    <string name="agent_overlay_active">Open Assistant is controlling your phone</string>
+    <string name="agent_overlay_take_over">Take over</string>
+    <string name="agent_overlay_stop">Stop</string>
+</resources>
