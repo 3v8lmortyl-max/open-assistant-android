@@ -1,0 +1,445 @@
+package ai.openassistant.android.agent.task
+
+import ai.openassistant.android.agent.action.ActionExecutor
+import ai.openassistant.android.agent.action.ActionResult
+import ai.openassistant.android.agent.action.ActionStatus
+import ai.openassistant.android.agent.action.AgentAction
+import ai.openassistant.android.agent.action.DevicePort
+import ai.openassistant.android.agent.action.Verification
+import ai.openassistant.android.agent.memory.MemoryItem
+import ai.openassistant.android.agent.memory.MemoryKind
+import ai.openassistant.android.agent.memory.MemoryStore
+import ai.openassistant.android.agent.safety.ApprovalDecision
+import ai.openassistant.android.agent.safety.ApprovalGate
+import ai.openassistant.android.agent.safety.ApprovalRequest
+import ai.openassistant.android.agent.safety.AuditEntry
+import ai.openassistant.android.agent.safety.AuditLog
+import ai.openassistant.android.agent.safety.RiskAssessment
+import ai.openassistant.android.agent.safety.RiskClassifier
+import ai.openassistant.android.agent.safety.RiskLevel
+import ai.openassistant.android.agent.safety.SideEffect
+import ai.openassistant.android.agent.screen.ScreenSerializer
+import ai.openassistant.android.agent.screen.ScreenState
+import ai.openassistant.android.agent.tools.ToolContext
+import ai.openassistant.android.agent.tools.ToolRegistry
+import ai.openassistant.android.agent.tools.ToolValidation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+data class TaskConfig(
+    val maxSteps: Int = 25,
+    /** Consecutive failures after which the planner is told to re-plan (Mobile-Agent-v3 uses 2). */
+    val escalateAfterFailures: Int = 2,
+    /** Consecutive failures after which the task fails. */
+    val maxConsecutiveFailures: Int = 4,
+    /** Recovery rounds (loop warnings / escalations) before giving up as stuck. */
+    val maxRecoveries: Int = 4,
+    /** Invalid planner outputs in a row before failing. */
+    val maxInvalidOutputs: Int = 2,
+    /** Past steps shown to the planner. */
+    val historyForPlanner: Int = 8,
+    /** Throw on an illegal state transition (tests). */
+    val strictTransitions: Boolean = false,
+    /** Observer for every state change (execution tracing, tests). StateFlow alone conflates. */
+    val onStateChange: (TaskState, String) -> Unit = { _, _ -> },
+)
+
+/**
+ * Runs one autonomous task: perceive → plan → classify risk → (approve) → act → verify →
+ * reflect, until the planner answers, gives up, or a limit is hit.
+ *
+ * Guarantees:
+ * - Only typed, validated actions run; the model's output is never executed as code.
+ * - HIGH-risk actions wait for explicit approval; forbidden ones (passwords) hand control to the
+ *   user; every decision and action is written to the [AuditLog] (lengths, not typed text).
+ * - Bounded: step budget, consecutive-failure limit, recovery limit, invalid-output limit, and
+ *   loop detection — no infinite retries.
+ * - Cancellable at every suspension point (cancel the coroutine running [run]); the user can
+ *   [requestTakeover] at any stage, which interrupts the current step, and [resume] later.
+ * - One task at a time.
+ */
+class TaskRunner(
+    private val planner: AgentPlanner,
+    private val port: DevicePort,
+    private val executor: ActionExecutor,
+    private val approvals: ApprovalGate,
+    private val audit: AuditLog,
+    private val tools: ToolRegistry = ToolRegistry(),
+    private val memory: MemoryStore? = null,
+    private val config: TaskConfig = TaskConfig(),
+    private val newId: () -> String = { UUID.randomUUID().toString().take(8) },
+    private val serializer: ScreenSerializer = ScreenSerializer(),
+    private val loopDetector: LoopDetector = LoopDetector(),
+) {
+    private val _snapshot = MutableStateFlow<TaskSnapshot?>(null)
+    val snapshot: StateFlow<TaskSnapshot?> = _snapshot.asStateFlow()
+
+    private val takeover = MutableStateFlow(false)
+    private val resumes = MutableStateFlow(0)
+    private val running = Mutex()
+
+    /** Interrupts the current step and gives the user control until [resume]. */
+    fun requestTakeover() {
+        takeover.value = true
+    }
+
+    /** Hands control back to the agent after a takeover or a "needs you" pause. */
+    fun resume() {
+        takeover.value = false
+        resumes.update { it + 1 }
+    }
+
+    suspend fun run(goal: String): TaskSnapshot {
+        val taskId = newId()
+        if (!running.tryLock()) {
+            return TaskSnapshot(taskId, goal, TaskState.Failed, message = "Another task is already running.")
+        }
+        try {
+            takeover.value = false
+            _snapshot.value = TaskSnapshot(taskId, goal, TaskState.Created, startedAtMs = port.now(), message = "Starting")
+            config.onStateChange(TaskState.Created, "Starting")
+            audit(taskId, "task_started", goal.take(200))
+            return loop(taskId, goal)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { finish(taskId, TaskState.Cancelled, "Cancelled by the user.") }
+            throw e
+        } finally {
+            running.unlock()
+        }
+    }
+
+    private suspend fun loop(taskId: String, goal: String): TaskSnapshot {
+        val steps = mutableListOf<StepRecord>()
+        val hints = mutableListOf<String>()
+        var consecutiveFailures = 0
+        var recoveries = 0
+        var invalidOutputs = 0
+
+        for (step in 1..config.maxSteps) {
+            move(TaskState.Planning, "Step $step: looking at the screen")
+            val screen = port.readScreen()
+                ?: return finish(taskId, TaskState.Failed, "Screen access is not available. Turn on the Open Assistant accessibility service.")
+
+            val request = PlannerRequest(
+                taskId = taskId,
+                goal = goal,
+                screen = screen,
+                screenText = serializer.serialize(screen),
+                history = steps.takeLast(config.historyForPlanner),
+                hints = hints.toList(),
+                memory = memory?.relevant(goal, screen.packageName)?.map { it.text }.orEmpty(),
+                skills = tools.describeForPlanner(),
+                step = step,
+                maxSteps = config.maxSteps,
+            )
+            hints.clear()
+            move(TaskState.Planning, "Step $step: deciding what to do")
+            val outcome = interruptible { planner.decide(request) }
+            if (outcome == null) {
+                handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
+                hints += "The user took control and has handed it back. The screen may have changed."
+                continue
+            }
+            val decision = when (outcome) {
+                is PlannerOutcome.Invalid -> {
+                    invalidOutputs++
+                    audit(taskId, "planner_invalid", outcome.reason.take(200))
+                    if (invalidOutputs > config.maxInvalidOutputs) {
+                        return finish(taskId, TaskState.Failed, "The assistant could not produce a valid action: ${outcome.reason}")
+                    }
+                    hints += "Your previous reply was rejected: ${outcome.reason} Reply with exactly one JSON object as specified."
+                    continue
+                }
+                is PlannerOutcome.Decided -> outcome.decision.also { invalidOutputs = 0 }
+            }
+            val action = decision.action
+
+            when (action) {
+                is AgentAction.Answer -> {
+                    rememberOutcome(goal, screen, steps, success = true)
+                    return finish(taskId, TaskState.Completed, action.text, answer = action.text, steps = steps)
+                }
+                is AgentAction.Status -> {
+                    rememberOutcome(goal, screen, steps, success = action.success)
+                    val state = if (action.success) TaskState.Completed else TaskState.Failed
+                    val message = action.message.ifBlank { if (action.success) "Done." else "This task cannot be completed." }
+                    return finish(taskId, state, message, answer = action.message.takeIf { action.success && it.isNotBlank() }, steps = steps)
+                }
+                is AgentAction.RequestTakeover -> {
+                    steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "Takeover"), signature(action, screen), null, null, "handed to user")
+                    publishSteps(steps)
+                    audit(taskId, "takeover_requested", action.reason.take(200))
+                    takeover.value = true
+                    handOver(taskId, "The assistant needs you: ${action.reason}. Tap Resume when done.")
+                    hints += "The user handled \"${action.reason}\" and handed control back. Re-check the screen."
+                    continue
+                }
+                else -> Unit
+            }
+
+            // --- Validate tools and classify risk ---
+            val tool = (action as? AgentAction.UseTool)?.let { tools.validate(it.tool, it.arguments) }
+            if (tool is ToolValidation.Invalid) {
+                hints += tool.reason
+                steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "invalid tool"), signature(action, screen), null, null, tool.reason)
+                publishSteps(steps)
+                invalidOutputs++
+                if (invalidOutputs > config.maxInvalidOutputs) return finish(taskId, TaskState.Failed, tool.reason, steps = steps)
+                continue
+            }
+            val risk = if (tool is ToolValidation.Valid) {
+                RiskAssessment(tool.tool.risk, tool.tool.sideEffects.firstOrNull() ?: SideEffect.None, "Tool ${tool.tool.name}")
+            } else {
+                RiskClassifier.assess(action, screen)
+            }
+            val description = describe(action, screen, forUser = true)
+
+            if (risk.forbidden) {
+                audit(taskId, "forbidden", "${describe(action, screen, forUser = false)}: ${risk.reason}", risk.level)
+                steps += StepRecord(step, decision, risk, signature(action, screen), null, null, "forbidden")
+                publishSteps(steps)
+                takeover.value = true
+                handOver(taskId, "This step needs you: ${risk.reason}. Do it yourself, then tap Resume.")
+                hints += "The agent may not do \"${risk.reason}\"; the user was asked to do it and handed control back."
+                continue
+            }
+
+            if (risk.needsApproval) {
+                val req = ApprovalRequest("$taskId-$step", goal, action, description, risk)
+                move(TaskState.AwaitingApproval, "Waiting for your OK: $description")
+                _snapshot.update { it?.copy(pendingApproval = req) }
+                audit(taskId, "approval_requested", describe(action, screen, forUser = false), risk.level)
+                val answer = interruptible { approvals.request(req) } ?: ApprovalDecision.TakeOver
+                _snapshot.update { it?.copy(pendingApproval = null) }
+                audit(taskId, "approval_${answer.name.lowercase()}", describe(action, screen, forUser = false), risk.level)
+                when (answer) {
+                    ApprovalDecision.Approved -> Unit
+                    ApprovalDecision.Denied -> {
+                        steps += StepRecord(step, decision, risk, signature(action, screen), null, null, "declined by user")
+                        publishSteps(steps)
+                        move(TaskState.Planning, "You declined: $description")
+                        hints += "The user declined \"$description\". Do not try it again; find another way or finish with status infeasible."
+                        continue
+                    }
+                    ApprovalDecision.TakeOver -> {
+                        takeover.value = true
+                        handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
+                        hints += "The user took control instead of approving \"$description\" and handed it back. Re-check the screen."
+                        continue
+                    }
+                }
+            }
+
+            // --- Execute and verify ---
+            move(TaskState.Executing, description)
+            val result = interruptible {
+                if (tool is ToolValidation.Valid) runTool(taskId, step, action, tool, goal) else executor.execute("$taskId-$step", action, screen)
+            }
+            if (result == null) {
+                handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
+                hints += "The user took control during \"$description\" and handed it back. Check whether it happened."
+                continue
+            }
+            move(TaskState.Verifying, "Checking the result")
+            val record = StepRecord(step, decision, risk, signature(action, screen), result, result.resultingScreen?.fingerprint)
+            steps += record
+            publishSteps(steps)
+            audit(taskId, "action", "${describe(action, screen, forUser = false)} -> ${result.status} (${result.verification}, ${result.durationMs} ms)", risk.level)
+
+            if (tool is ToolValidation.Valid) {
+                hints += "Tool ${tool.tool.name} returned: ${result.error ?: "ok"}"
+            }
+            if (result.ok) {
+                consecutiveFailures = 0
+            } else {
+                consecutiveFailures++
+                hints += "The last action (${describe(action, screen, forUser = false)}) ${statusText(result)}"
+            }
+            if (consecutiveFailures >= config.maxConsecutiveFailures) {
+                return finish(taskId, TaskState.Failed, "Stopped after $consecutiveFailures failed actions in a row. Last problem: ${result.error ?: result.status}", steps = steps)
+            }
+
+            val warnings = loopDetector.detect(steps)
+            if (warnings.isNotEmpty() || consecutiveFailures >= config.escalateAfterFailures) {
+                recoveries++
+                move(TaskState.Recovering, warnings.firstOrNull() ?: "Re-planning after failed actions")
+                if (recoveries > config.maxRecoveries) {
+                    return finish(taskId, TaskState.Failed, "The assistant seems stuck: ${warnings.firstOrNull() ?: "repeated failures"}", steps = steps)
+                }
+                hints += warnings
+                if (consecutiveFailures >= config.escalateAfterFailures) {
+                    hints += "Several actions in a row did not work. Re-plan from the current screen; use navigate_back if you are on a wrong page."
+                }
+                if (result.verification == Verification.Unexpected) {
+                    hints += "The screen changed into something unexpected; you may need to go back."
+                }
+            }
+        }
+        return finish(taskId, TaskState.Failed, "Step limit (${config.maxSteps}) reached without finishing.", steps = steps)
+    }
+
+    private suspend fun runTool(taskId: String, step: Int, action: AgentAction, tool: ToolValidation.Valid, goal: String): ActionResult {
+        val start = port.now()
+        val r = tool.tool.execute(tool.args, ToolContext(taskId, goal))
+        return ActionResult(
+            actionId = "$taskId-$step",
+            action = action,
+            status = if (r.success) ActionStatus.Succeeded else ActionStatus.Failed,
+            target = null,
+            startedAtMs = start,
+            durationMs = port.now() - start,
+            verification = Verification.NotApplicable,
+            error = r.output.take(500),
+            resultingScreen = port.readScreen(),
+        )
+    }
+
+    /** Runs [block]; returns null if the user takes over while it runs (the block is cancelled). */
+    private suspend fun <T> interruptible(block: suspend () -> T): T? {
+        if (takeover.value) return null
+        return coroutineScope {
+            val work = async { block() }
+            val watcher = launch {
+                takeover.first { it }
+                work.cancel(TakeoverCancellation())
+            }
+            try {
+                work.await()
+            } catch (e: TakeoverCancellation) {
+                null
+            } catch (e: CancellationException) {
+                if (takeover.value && e.cause is TakeoverCancellation) null else throw e
+            } finally {
+                watcher.cancel()
+            }
+        }
+    }
+
+    private class TakeoverCancellation : CancellationException("User took over")
+
+    private suspend fun handOver(taskId: String, message: String) {
+        val seen = resumes.value
+        move(TaskState.Waiting, message)
+        audit(taskId, "waiting_for_user", message.take(200))
+        resumes.first { it != seen }
+        takeover.value = false
+        audit(taskId, "resumed", "")
+    }
+
+    private fun move(state: TaskState, message: String) {
+        val current = _snapshot.value ?: return
+        if (current.state != state && !current.state.canTransitionTo(state)) {
+            if (config.strictTransitions) error("Illegal task transition ${current.state} -> $state")
+            return
+        }
+        if (current.state != state) config.onStateChange(state, message)
+        _snapshot.value = current.copy(state = state, message = message)
+    }
+
+    private fun publishSteps(steps: List<StepRecord>) {
+        _snapshot.update { it?.copy(steps = steps.toList()) }
+    }
+
+    private fun finish(
+        taskId: String,
+        state: TaskState,
+        message: String,
+        answer: String? = null,
+        steps: List<StepRecord>? = null,
+    ): TaskSnapshot {
+        val current = _snapshot.value
+        val final = (current ?: TaskSnapshot(taskId, "", TaskState.Created)).copy(
+            state = state,
+            message = message,
+            answer = answer,
+            pendingApproval = null,
+            steps = steps?.toList() ?: current?.steps.orEmpty(),
+            finishedAtMs = port.now(),
+        )
+        if (current != null && current.state.isTerminal) return current
+        _snapshot.value = final
+        config.onStateChange(state, message)
+        audit(taskId, "task_${state.name.lowercase()}", message.take(200))
+        return final
+    }
+
+    /** Stores an episode summary and, on success, the navigation path as app knowledge. */
+    private fun rememberOutcome(goal: String, screen: ScreenState, steps: List<StepRecord>, success: Boolean) {
+        val store = memory ?: return
+        val now = port.now()
+        store.add(MemoryItem(newId(), MemoryKind.Episode, screen.packageName.orEmpty(), "Task \"${goal.take(80)}\" ${if (success) "succeeded" else "failed"} in ${steps.size} steps", now))
+        if (!success) return
+        val path = steps.filter { it.succeeded && it.risk.level == RiskLevel.Low && it.action is AgentAction.Click }
+            // Row title only ("Network & internet", not its subtitle), which is what stays stable.
+            .mapNotNull { it.result?.target?.label?.substringBefore(", ")?.takeIf { l -> l.isNotBlank() && l.length <= 40 } }
+        if (path.isNotEmpty()) {
+            store.add(MemoryItem(newId(), MemoryKind.AppKnowledge, screen.packageName.orEmpty(), "For \"${goal.take(60)}\": tap ${path.joinToString(" → ")}", now))
+        }
+    }
+
+    private fun audit(taskId: String, event: String, detail: String, risk: RiskLevel? = null) {
+        runCatching { audit.record(AuditEntry(port.now(), taskId, event, detail, risk)) }
+    }
+
+    private fun statusText(r: ActionResult): String = when (r.status) {
+        ActionStatus.NoEffect -> "had no visible effect${r.error?.let { ": $it" } ?: ""}"
+        ActionStatus.Blocked -> "was refused: ${r.error}"
+        ActionStatus.TimedOut -> "timed out"
+        ActionStatus.Failed -> "failed: ${r.error}"
+        ActionStatus.Cancelled -> "was cancelled"
+        ActionStatus.Succeeded -> "succeeded"
+    }
+
+    companion object {
+        /** Stable description for loop detection: no snapshot ids. */
+        fun signature(action: AgentAction, screen: ScreenState): String {
+            fun target(ref: String?): String = ref?.let { r -> screen.element(r)?.let { it.label.ifBlank { it.resourceId ?: it.role } } ?: r }.orEmpty()
+            return when (action) {
+                is AgentAction.Click -> "click ${target(action.target.ref)}"
+                is AgentAction.LongPress -> "long_press ${target(action.target.ref)}"
+                is AgentAction.InputText -> "input_text ${target(action.target?.ref)} len=${action.text.length}"
+                is AgentAction.Scroll -> "scroll ${action.direction} ${target(action.target?.ref)}"
+                is AgentAction.Swipe -> "swipe ${action.fromX},${action.fromY}->${action.toX},${action.toY}"
+                is AgentAction.OpenApp -> "open_app ${action.app}"
+                is AgentAction.OpenSettings -> "open_settings ${action.page.wireName}"
+                is AgentAction.UseTool -> "use_tool ${action.tool}"
+                else -> action.type
+            }
+        }
+
+        /** [forUser] includes typed text (shown to the user who owns it); audit gets lengths only. */
+        fun describe(action: AgentAction, screen: ScreenState?, forUser: Boolean): String {
+            fun label(ref: String?): String = ref?.let { r -> screen?.element(r)?.let { e -> "\"${e.label.ifBlank { e.resourceId ?: e.role }.take(60)}\"" } ?: r } ?: "the focused field"
+            return when (action) {
+                is AgentAction.Click -> "Tap ${label(action.target.ref)}"
+                is AgentAction.LongPress -> "Long-press ${label(action.target.ref)}"
+                is AgentAction.InputText -> {
+                    val what = if (forUser) "\"${action.text.take(120)}\"" else "${action.text.length} characters"
+                    "Type $what into ${label(action.target?.ref)}" + if (action.submit) " and submit" else ""
+                }
+                is AgentAction.Scroll -> "Scroll ${action.direction.name.lowercase()}"
+                is AgentAction.Swipe -> "Swipe"
+                AgentAction.NavigateBack -> "Go back"
+                AgentAction.NavigateHome -> "Go to the home screen"
+                is AgentAction.OpenApp -> "Open ${action.app}"
+                is AgentAction.OpenSettings -> "Open ${action.page.wireName.replace('_', ' ')} settings"
+                is AgentAction.Wait -> "Wait ${action.millis} ms"
+                is AgentAction.UseTool -> "Run ${action.tool}"
+                is AgentAction.Answer -> "Answer"
+                is AgentAction.Status -> "Finish"
+                is AgentAction.RequestTakeover -> "Ask you to take over"
+            }
+        }
+    }
+}
