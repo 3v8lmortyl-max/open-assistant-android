@@ -1,5 +1,6 @@
 package ai.openassistant.android
 
+import ai.openassistant.android.ui.agent.AgentScreen
 import ai.openassistant.android.ui.auth.AuthPocScreen
 import ai.openassistant.android.ui.voice.VoiceAssistantScreen
 import android.os.Bundle
@@ -27,6 +28,7 @@ class MainActivity : ComponentActivity() {
             var loaded by remember { mutableStateOf(false) }
             // Saved so rotation keeps the user on the screen they chose.
             var showVoice by rememberSaveable { mutableStateOf<Boolean?>(null) }
+            var showAgent by rememberSaveable { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
                 account = runCatching { client.connectedAccount() }.getOrNull()
@@ -37,8 +39,12 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 when {
                     !loaded -> Surface(modifier = Modifier.fillMaxSize()) {}
+                    showVoice == true && account != null && showAgent -> {
+                        AgentScreen(onBack = { showAgent = false })
+                        BackHandler { showAgent = false }
+                    }
                     showVoice == true && account != null ->
-                        VoiceAssistantScreen(onOpenAccount = { showVoice = false })
+                        VoiceAssistantScreen(onOpenAccount = { showVoice = false }, onOpenAgent = { showAgent = true })
                     else -> {
                         AuthPocScreen(
                             client = client,

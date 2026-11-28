@@ -75,6 +75,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 @Composable
 fun VoiceAssistantScreen(
     onOpenAccount: () -> Unit,
+    onOpenAgent: () -> Unit = {},
     viewModel: VoiceViewModel = viewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -112,6 +113,7 @@ fun VoiceAssistantScreen(
         onClear = viewModel::clearConversation,
         onDismissError = viewModel::dismissError,
         onOpenAccount = onOpenAccount,
+        onOpenAgent = onOpenAgent,
         onOpenAppSettings = {
             context.startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
@@ -132,6 +134,7 @@ private fun VoiceAssistantContent(
     onClear: () -> Unit,
     onDismissError: () -> Unit,
     onOpenAccount: () -> Unit,
+    onOpenAgent: () -> Unit,
     onOpenAppSettings: () -> Unit,
 ) {
     Surface(modifier = Modifier.fillMaxSize()) {
@@ -151,6 +154,7 @@ private fun VoiceAssistantContent(
                 if (state.turns.isNotEmpty() && !state.phase.isActive) {
                     TextButton(onClick = onClear) { Text("Clear") }
                 }
+                TextButton(onClick = onOpenAgent) { Text("Agent") }
                 TextButton(onClick = onOpenAccount) { Text("Account") }
             }
 
