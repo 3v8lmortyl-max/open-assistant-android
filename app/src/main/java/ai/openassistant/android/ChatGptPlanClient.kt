@@ -58,7 +58,7 @@ class ChatGptPlanClient(context: Context) {
         )
 
         val server = withContext(Dispatchers.IO) {
-            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply {
+            ServerSocket(1455, 1, InetAddress.getByName("127.0.0.1")).apply {
                 soTimeout = 180_000
             }
         }
