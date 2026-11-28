@@ -152,7 +152,7 @@ class ChatGptPlanClient(context: Context) {
         val model = listModels().firstOrNull() ?: error("No list-visible models are available for this account.")
         val payload = AndroidJson()
             .put("model", model.slug)
-            .put("input", "Reply with exactly: Token sharing works.")
+            .put("input", JSONArray().put(AndroidJson().put("role", "user").put("content", "Reply with exactly: Token sharing works.")))
             .put("store", false)
             .put("stream", true)
             .toString()
