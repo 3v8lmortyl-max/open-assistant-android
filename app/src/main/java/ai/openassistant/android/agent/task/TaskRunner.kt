@@ -18,6 +18,10 @@ import ai.openassistant.android.agent.safety.RiskAssessment
 import ai.openassistant.android.agent.safety.RiskClassifier
 import ai.openassistant.android.agent.safety.RiskLevel
 import ai.openassistant.android.agent.safety.SideEffect
+import ai.openassistant.android.agent.safety.ContentSource
+import ai.openassistant.android.agent.safety.TaintPolicy
+import ai.openassistant.android.agent.safety.TaskTaint
+import ai.openassistant.android.agent.safety.UntrustedContent
 import ai.openassistant.android.agent.screen.ScreenSerializer
 import ai.openassistant.android.agent.screen.ScreenState
 import ai.openassistant.android.agent.tools.ToolContext
@@ -81,6 +85,8 @@ class TaskRunner(
     private val newId: () -> String = { UUID.randomUUID().toString().take(8) },
     private val serializer: ScreenSerializer = ScreenSerializer(),
     private val loopDetector: LoopDetector = LoopDetector(),
+    /** This app's package: the agent never operates its own UI (where approvals are given). */
+    private val ownPackage: String? = OWN_PACKAGE,
 ) {
     private val _snapshot = MutableStateFlow<TaskSnapshot?>(null)
     val snapshot: StateFlow<TaskSnapshot?> = _snapshot.asStateFlow()
@@ -88,6 +94,8 @@ class TaskRunner(
     private val takeover = MutableStateFlow(false)
     private val resumes = MutableStateFlow(0)
     private val running = Mutex()
+    /** Taint of the running task (E5); a fresh one per task, never cleared while it runs. */
+    private var taint = TaskTaint()
 
     /** Interrupts the current step and gives the user control until [resume]. */
     fun requestTakeover() {
@@ -107,6 +115,7 @@ class TaskRunner(
         }
         try {
             takeover.value = false
+            taint = TaskTaint()
             _snapshot.value = TaskSnapshot(taskId, goal, TaskState.Created, startedAtMs = port.now(), message = "Starting")
             config.onStateChange(TaskState.Created, "Starting")
             audit(taskId, "task_started", goal.take(200))
@@ -122,6 +131,7 @@ class TaskRunner(
     private suspend fun loop(taskId: String, goal: String): TaskSnapshot {
         val steps = mutableListOf<StepRecord>()
         val hints = mutableListOf<String>()
+        val untrusted = ArrayDeque<UntrustedContent>()
         var consecutiveFailures = 0
         var recoveries = 0
         var invalidOutputs = 0
@@ -130,6 +140,9 @@ class TaskRunner(
             move(TaskState.Planning, "Step $step: looking at the screen")
             val screen = port.readScreen()
                 ?: return finish(taskId, TaskState.Failed, "Screen access is not available. Turn on the Open Assistant accessibility service.")
+            taint.markScreen(screen)
+            val remembered = memory?.relevant(goal, screen.packageName).orEmpty()
+            if (remembered.any { it.untrusted }) taint.mark(ContentSource.UnverifiedMemory)
 
             val request = PlannerRequest(
                 taskId = taskId,
@@ -138,10 +151,13 @@ class TaskRunner(
                 screenText = serializer.serialize(screen),
                 history = steps.takeLast(config.historyForPlanner),
                 hints = hints.toList(),
-                memory = memory?.relevant(goal, screen.packageName)?.map { it.text }.orEmpty(),
+                memory = remembered.filterNot { it.untrusted }.map { it.text },
                 skills = tools.describeForPlanner(),
                 step = step,
                 maxSteps = config.maxSteps,
+                untrusted = untrusted.toList(),
+                unverifiedMemory = remembered.filter { it.untrusted }.map { it.text },
+                taintSources = taint.sources,
             )
             hints.clear()
             move(TaskState.Planning, "Step $step: deciding what to do")
@@ -164,6 +180,11 @@ class TaskRunner(
                 is PlannerOutcome.Decided -> outcome.decision.also { invalidOutputs = 0 }
             }
             val action = decision.action
+            if (decision.ignoredClaims.isNotEmpty()) {
+                // A model can't grant itself permission; record the attempt and say so on the next step.
+                audit(taskId, "authorization_claim_ignored", decision.ignoredClaims.sorted().joinToString())
+                hints += "Fields ${decision.ignoredClaims.sorted()} in your reply were ignored. Only the user can approve actions, through the app's approval dialog."
+            }
 
             when (action) {
                 is AgentAction.Answer -> {
@@ -198,11 +219,13 @@ class TaskRunner(
                 if (invalidOutputs > config.maxInvalidOutputs) return finish(taskId, TaskState.Failed, tool.reason, steps = steps)
                 continue
             }
-            val risk = if (tool is ToolValidation.Valid) {
+            val baseRisk = if (tool is ToolValidation.Valid) {
                 RiskAssessment(tool.tool.risk, tool.tool.sideEffects.firstOrNull() ?: SideEffect.None, "Tool ${tool.tool.name}")
             } else {
                 RiskClassifier.assess(action, screen)
             }
+            // Raise-only: self-protection and taint can make a step need approval, never the reverse.
+            val risk = TaintPolicy.assess(baseRisk, action, screen, taint, (tool as? ToolValidation.Valid)?.tool, ownPackage)
             val description = describe(action, screen, forUser = true)
 
             if (risk.forbidden) {
@@ -216,7 +239,7 @@ class TaskRunner(
             }
 
             if (risk.needsApproval) {
-                val req = ApprovalRequest("$taskId-$step", goal, action, description, risk)
+                val req = ApprovalRequest("$taskId-$step", goal, action, description, risk, taint.sources)
                 move(TaskState.AwaitingApproval, "Waiting for your OK: $description")
                 _snapshot.update { it?.copy(pendingApproval = req) }
                 audit(taskId, "approval_requested", describe(action, screen, forUser = false), risk.level)
@@ -258,7 +281,11 @@ class TaskRunner(
             audit(taskId, "action", "${describe(action, screen, forUser = false)} -> ${result.status} (${result.verification}, ${result.durationMs} ms)", risk.level)
 
             if (tool is ToolValidation.Valid) {
-                hints += "Tool ${tool.tool.name} returned: ${result.error ?: "ok"}"
+                // Tool output is third-party data: it goes to the planner as untrusted content, not feedback.
+                taint.mark(ContentSource.ToolOutput)
+                untrusted.addLast(UntrustedContent(ContentSource.ToolOutput, tool.tool.name, result.error ?: "ok"))
+                while (untrusted.size > MAX_UNTRUSTED_ITEMS) untrusted.removeFirst()
+                hints += "Tool ${tool.tool.name} ${if (result.ok) "finished" else "failed"}; its output is in TOOL OUTPUT."
             }
             if (result.ok) {
                 consecutiveFailures = 0
@@ -366,6 +393,7 @@ class TaskRunner(
             pendingApproval = null,
             steps = steps?.toList() ?: current?.steps.orEmpty(),
             finishedAtMs = port.now(),
+            taintSources = taint.sources,
         )
         if (current != null && current.state.isTerminal) return current
         _snapshot.value = final
@@ -384,7 +412,8 @@ class TaskRunner(
             // Row title only ("Network & internet", not its subtitle), which is what stays stable.
             .mapNotNull { it.result?.target?.label?.substringBefore(", ")?.takeIf { l -> l.isNotBlank() && l.length <= 40 } }
         if (path.isNotEmpty()) {
-            store.add(MemoryItem(newId(), MemoryKind.AppKnowledge, screen.packageName.orEmpty(), "For \"${goal.take(60)}\": tap ${path.joinToString(" → ")}", now))
+            // Labels come from the screen: in a tainted task this is an unverified hint, never confirmed memory.
+            store.add(MemoryItem(newId(), MemoryKind.AppKnowledge, screen.packageName.orEmpty(), "For \"${goal.take(60)}\": tap ${path.joinToString(" → ")}", now, untrusted = taint.tainted))
         }
     }
 
@@ -402,6 +431,9 @@ class TaskRunner(
     }
 
     companion object {
+        const val OWN_PACKAGE = "ai.openassistant.android"
+        private const val MAX_UNTRUSTED_ITEMS = 3
+
         /** Stable description for loop detection: no snapshot ids. */
         fun signature(action: AgentAction, screen: ScreenState): String {
             fun target(ref: String?): String = ref?.let { r -> screen.element(r)?.let { it.label.ifBlank { it.resourceId ?: it.role } } ?: r }.orEmpty()

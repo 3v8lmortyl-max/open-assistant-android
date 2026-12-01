@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: test fixture for instrumentation tests and the benchmark harness. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".fixture.FixtureActivity"
+            android:exported="false"
+            android:label="Open Assistant fixture"
+            android:windowSoftInputMode="adjustNothing|stateHidden" />
+    </application>
+</manifest>

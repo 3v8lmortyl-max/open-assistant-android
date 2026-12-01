@@ -1,5 +1,7 @@
 package ai.openassistant.android
 
+import ai.openassistant.android.auth.CredentialStore
+import ai.openassistant.android.auth.StoredTokens
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -12,7 +14,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class TokenVault(context: Context) {
+internal class TokenVault(context: Context) : CredentialStore {
     private val prefs = context.getSharedPreferences("siwc_local_vault", Context.MODE_PRIVATE)
     private val alias = "open_assistant_siwc_aes_gcm"
 
@@ -37,10 +39,15 @@ internal class TokenVault(context: Context) {
             .put("saved_at_ms", System.currentTimeMillis())
             .put("scopes", scopes.joinToString(" "))
         val encrypted = encrypt(record.toString().toByteArray(StandardCharsets.UTF_8))
-        prefs.edit()
-            .putString("credential_iv", Base64.encodeToString(encrypted.first, Base64.NO_WRAP))
-            .putString("credential_ciphertext", Base64.encodeToString(encrypted.second, Base64.NO_WRAP))
-            .apply()
+        // Review fix (A2): a completed sign-in starts a new credential generation, under the same lock
+        // as refresh and sign-out, so a refresh that was in flight can never overwrite it.
+        synchronized(LOCK) {
+            prefs.edit()
+                .putString("credential_iv", Base64.encodeToString(encrypted.first, Base64.NO_WRAP))
+                .putString("credential_ciphertext", Base64.encodeToString(encrypted.second, Base64.NO_WRAP))
+                .putLong(GENERATION, generation() + 1)
+                .apply()
+        }
     }
 
     fun accessToken(): String? = readRecord()?.optString("access_token")?.takeIf { it.isNotBlank() }
@@ -53,6 +60,62 @@ internal class TokenVault(context: Context) {
         val clientId = record.optString("client_id")
         if (subject.isBlank() || clientId.isBlank()) return null
         return ConnectedAccount(record.optString("email"), subject, clientId)
+    }
+
+    // --- Refresh support (A2). Sign-in writes through save() above; every credential change, sign-in
+    // included, happens under LOCK, shared by all TokenVault instances in the process. ---
+
+    override fun loadTokens(): StoredTokens? = synchronized(LOCK) {
+        val record = readRecord() ?: return null
+        val access = record.optString("access_token").takeIf { it.isNotBlank() } ?: return null
+        val clientId = record.optString("client_id").takeIf { it.isNotBlank() } ?: return null
+        return StoredTokens(
+            accessToken = access,
+            refreshToken = record.optString("refresh_token"),
+            idToken = record.optString("id_token").takeIf { it.isNotBlank() },
+            clientId = clientId,
+            expiresAtMs = record.optLong("saved_at_ms") + record.optLong("expires_in", 3600) * 1000,
+            scopes = record.optString("scopes").split(" ").filter { it.isNotBlank() }.toSet(),
+            generation = generation(),
+        )
+    }
+
+    override fun replaceTokens(expected: StoredTokens, next: StoredTokens): Boolean = synchronized(LOCK) {
+        if (generation() != expected.generation) return false
+        val record = readRecord() ?: return false
+        if (record.optString("refresh_token") != expected.refreshToken) return false
+        val now = System.currentTimeMillis()
+        record.put("access_token", next.accessToken)
+            .put("refresh_token", next.refreshToken)
+            .put("expires_in", ((next.expiresAtMs - now) / 1000).coerceAtLeast(0))
+            .put("saved_at_ms", now)
+            .put("scopes", next.scopes.joinToString(" "))
+        next.idToken?.let { record.put("id_token", it) }
+        writeRecord(record)
+        return true
+    }
+
+    override fun clearTokensIf(expected: StoredTokens): Boolean = synchronized(LOCK) {
+        if (generation() != expected.generation) return false
+        if (readRecord()?.optString("refresh_token") != expected.refreshToken) return false
+        clearTokens()
+        return true
+    }
+
+    /** Removes the tokens unconditionally and starts a new generation; the host id stays. */
+    fun clearTokens() = synchronized(LOCK) {
+        prefs.edit().remove("credential_iv").remove("credential_ciphertext").putLong(GENERATION, generation() + 1).commit()
+        Unit
+    }
+
+    private fun generation(): Long = prefs.getLong(GENERATION, 0L)
+
+    private fun writeRecord(record: JSONObject) {
+        val encrypted = encrypt(record.toString().toByteArray(StandardCharsets.UTF_8))
+        prefs.edit()
+            .putString("credential_iv", Base64.encodeToString(encrypted.first, Base64.NO_WRAP))
+            .putString("credential_ciphertext", Base64.encodeToString(encrypted.second, Base64.NO_WRAP))
+            .commit()
     }
 
     private fun readRecord(): JSONObject? {
@@ -77,6 +140,12 @@ internal class TokenVault(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
         return cipher.doFinal(ciphertext)
+    }
+
+    private companion object {
+        /** One lock for every instance: they all share the same preferences file. */
+        val LOCK = Any()
+        const val GENERATION = "credential_generation"
     }
 
     private fun getOrCreateKey(): SecretKey {

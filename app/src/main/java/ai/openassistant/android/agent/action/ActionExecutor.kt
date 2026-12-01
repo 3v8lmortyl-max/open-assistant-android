@@ -4,6 +4,7 @@ import ai.openassistant.android.agent.screen.ElementResolver
 import ai.openassistant.android.agent.screen.Resolution
 import ai.openassistant.android.agent.screen.ScreenState
 import ai.openassistant.android.agent.screen.UiElement
+import ai.openassistant.android.agent.screen.WindowKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
@@ -104,9 +105,12 @@ class ActionExecutor(
                 val ref = if (action is AgentAction.Click) action.target else (action as AgentAction.LongPress).target
                 val element = resolve(ref) ?: return blocked(actionId, action, start, "Element ${ref.ref} is no longer on screen; read the screen again.")
                 if (!element.enabled) return blocked(actionId, action, start, "Element ${element.ref} is disabled.", element)
+                // C5: never act on a control the user cannot see, even though its node is still reachable.
+                if (element.covered) return blocked(actionId, action, start, coveredMessage(element), element)
                 val command = if (action is AgentAction.Click) DeviceCommand.ClickElement(element) else DeviceCommand.LongPressElement(element)
                 val secondChannel = action is AgentAction.Click && allowSecondChannel(element)
-                val tap = DeviceCommand.TapPoint(element.bounds.centerX, element.bounds.centerY)
+                // Freshly resolved element, so this is the uncovered part of the current screen.
+                val tap = DeviceCommand.TapPoint(element.tapX, element.tapY)
                 var attempts = 1
                 var settle = dispatchAndSettle(command, fresh)
                 if (settle == null && secondChannel) {
@@ -129,6 +133,8 @@ class ActionExecutor(
                     ?: return blocked(actionId, action, start, "No text field is focused; tap one first or give its element ref.")
                 if (!element.editable) return blocked(actionId, action, start, "Element ${element.ref} is not a text field.", element)
                 if (element.secret) return blocked(actionId, action, start, "Password fields must be filled in by the user.", element)
+                // The keyboard over its own field is normal (text is set on the node); anything else hiding it is not.
+                if (element.covered && element.coveredBy != WindowKind.InputMethod) return blocked(actionId, action, start, coveredMessage(element), element)
                 val settle = dispatchAndSettle(DeviceCommand.SetText(element, action.text, action.submit), fresh)
                     ?: return result(actionId, action, ActionStatus.Failed, element, start, Verification.NoChange, "Text could not be entered.")
                 val after = settle.screen
@@ -177,6 +183,16 @@ class ActionExecutor(
             }
             else -> blocked(actionId, action, start, "Unsupported action ${action.type}.")
         }
+    }
+
+    private fun coveredMessage(e: UiElement): String {
+        val by = when (e.coveredBy) {
+            WindowKind.InputMethod -> "the keyboard"
+            WindowKind.AccessibilityOverlay -> "an overlay"
+            WindowKind.System -> "a system window or dialog"
+            else -> "another window"
+        }
+        return "Element ${e.ref} is covered by $by. Close it, go back, or scroll the element into view first."
     }
 
     private var lastRejection: String? = null

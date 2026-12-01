@@ -172,6 +172,16 @@ private fun ApprovalDialog(request: ApprovalRequest, onDecision: (ApprovalDecisi
                 Text(request.description, style = MaterialTheme.typography.bodyLarge)
                 Text(request.risk.reason, style = MaterialTheme.typography.bodyMedium)
                 Text("Task: ${request.taskGoal}", style = MaterialTheme.typography.labelSmall)
+                if (request.taintSources.isNotEmpty()) {
+                    // E5: the step may have been suggested by text the user did not write.
+                    Text(
+                        "This task has read content from other apps (" +
+                            request.taintSources.joinToString { it.name.lowercase() } +
+                            "). Allow only if this is what you asked for.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         },
         confirmButton = { Button(onClick = { onDecision(ApprovalDecision.Approved) }) { Text("Allow") } },

@@ -137,8 +137,10 @@ adapted from Mika, Apache-2.0) → interruption handling inside `ConversationEng
   build environment has no device/emulator). Real-device checks are listed below.
 * `instructions` and multi-turn `assistant` input messages follow the public Responses API but
   have not been confirmed against the plan-usage endpoint.
-* No access-token refresh: the stored `refresh_token` is not used yet, so after the access
-  token expires the voice screen shows "Reconnect" and the user signs in again.
+* Access-token refresh (M2.0, `auth/TokenRefresher.kt`): requests refresh the token when it has
+  ≤ 5 min left and once after a 401, so a voice session should outlive the ~1 h access token.
+  Verified only against a scripted HTTP layer; a >1 h session on a device with the real plan
+  endpoint has **not** been run. If refresh is impossible the screen shows "Reconnect" as before.
 * Barge-in: speech during detection and recognizer start-up (~0.5–0.8 s) is not transcribed, so
   a question spoken without a pause may lose its first word; "Stop, …" patterns are unaffected.
   Feeding the captured pre-roll to the recognizer (`EXTRA_AUDIO_SOURCE`, API 33+) is future work.

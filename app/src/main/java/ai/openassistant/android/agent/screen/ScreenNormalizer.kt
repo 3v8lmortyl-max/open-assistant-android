@@ -23,6 +23,8 @@ class ScreenNormalizer(
         snapshotId: String,
         timestampMs: Long,
         activityName: String? = null,
+        /** Display density (px per dp), for the minimum reachable size of a partly covered element. */
+        density: Float = 1f,
     ): ScreenState {
         val keyboardVisible = windows.any { it.kind == WindowKind.InputMethod }
         val content = windows
@@ -82,6 +84,8 @@ class ScreenNormalizer(
             summaries += WindowSummary(window.id, window.kind, window.packageName, window.title, elements.size - before)
         }
 
+        occlude(elements, windows, width, height, density)
+
         val topApp = content.firstOrNull { it.kind == WindowKind.Application && it.root != null }
         val packageName = topApp?.packageName ?: content.firstOrNull()?.packageName
         val labelled = elements.count { it.label.isNotBlank() }
@@ -109,6 +113,48 @@ class ScreenNormalizer(
             timestampMs = timestampMs,
         )
     }
+
+    /**
+     * C5: marks what of each element a tap can reach. Every window on a higher layer covers it —
+     * including the keyboard and accessibility overlays (ours too), which are not content but do
+     * take touches. Nested interactive elements are avoided when enough remains without them.
+     */
+    private fun occlude(elements: MutableList<UiElement>, windows: List<RawWindow>, width: Int, height: Int, density: Float) {
+        val minSize = (MIN_TAP_DP * density).toInt().coerceAtLeast(1)
+        val layers = windows.associate { it.id to it.layer }
+        val windowRects = windows.mapNotNull { w -> (w.bounds ?: w.root?.bounds)?.clippedTo(width, height)?.takeIf { !it.isEmpty }?.let { w to it } }
+        for (i in elements.indices) {
+            val e = elements[i]
+            if (e.bounds.isEmpty) continue
+            val layer = layers[e.windowId] ?: continue
+            val own = windowRects.firstOrNull { it.first.id == e.windowId }
+            // A focused dialog or popup over this app window takes every touch on it (outside taps
+            // dismiss it), not only those inside its own rectangle.
+            val modal = own != null && !own.first.active && windowRects.any { (w, r) ->
+                w.layer > layer && w.kind == WindowKind.Application && w.active && Occlusion.intersect(r, own.second) != null
+            }
+            if (modal) {
+                elements[i] = e.copy(tapRegion = null, covered = true, coveredBy = WindowKind.Application)
+                continue
+            }
+            val above = windowRects.filter { (w, r) -> w.layer > layer && Occlusion.intersect(r, e.bounds) != null }
+            val hard = Occlusion.largestUncovered(e.bounds, above.map { it.second })
+            val coveredBy = above.firstOrNull()?.first?.kind
+            if (hard == null || hard.width < minSize || hard.height < minSize) {
+                elements[i] = e.copy(tapRegion = null, covered = true, coveredBy = coveredBy ?: WindowKind.Other)
+                continue
+            }
+            val nested = if (e.clickable || e.longClickable) {
+                elements.filter { o -> o !== e && o.windowId == e.windowId && (o.clickable || o.editable || o.checkable) && o.bounds != e.bounds && inside(o.bounds, e.bounds) }
+                    .map { it.bounds }
+            } else emptyList()
+            val soft = if (nested.isEmpty()) hard else Occlusion.largestUncovered(hard, nested)?.takeIf { it.width >= minSize && it.height >= minSize } ?: hard
+            if (soft != e.bounds) elements[i] = e.copy(tapRegion = soft, coveredBy = if (hard != e.bounds) coveredBy else null)
+        }
+    }
+
+    private fun inside(inner: Bounds, outer: Bounds) =
+        inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
 
     private fun ownLabel(node: RawNode): String? {
         if (node.password) return node.hintText?.trim()?.takeIf { it.isNotEmpty() }
@@ -179,5 +225,7 @@ class ScreenNormalizer(
         const val FNV_OFFSET = -0x340d631b7bdddcdbL // 0xcbf29ce484222325
         const val FNV_PRIME = 0x100000001b3L
         const val SPARSE_LABELS = 3
+        /** Smallest uncovered side, in dp, that still counts as safely tappable. */
+        const val MIN_TAP_DP = 8
     }
 }

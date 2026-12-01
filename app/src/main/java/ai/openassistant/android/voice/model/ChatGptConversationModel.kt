@@ -4,6 +4,7 @@ import ai.openassistant.android.ChatGptHttpException
 import ai.openassistant.android.ChatGptPlanClient
 import ai.openassistant.android.ChatGptStreamException
 import ai.openassistant.android.ResponseInputMessage
+import ai.openassistant.android.auth.AuthRequiredException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -84,6 +85,11 @@ class ChatGptConversationModel(
             )
             else -> ConversationModelException(message ?: "Request failed.", ConversationModelException.Kind.Server, this)
         }
+        // Refresh could not renew the sign-in (expired, revoked, never connected).
+        is AuthRequiredException -> ConversationModelException(
+            if (message == AuthRequiredException.NOT_CONNECTED) "Connect your ChatGPT account first." else message ?: AuthRequiredException.SIGN_IN_AGAIN,
+            ConversationModelException.Kind.AuthRequired, this,
+        )
         is ChatGptStreamException -> ConversationModelException(message ?: "The response failed.", ConversationModelException.Kind.Server, this)
         is IOException -> ConversationModelException("Network error. Check your connection and try again.", ConversationModelException.Kind.Network, this)
         else -> if (message == "Connect ChatGPT first.") {

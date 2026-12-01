@@ -6,6 +6,8 @@ import ai.openassistant.android.agent.action.DevicePort
 import ai.openassistant.android.agent.action.ScrollDirection
 import ai.openassistant.android.agent.action.SettingsPage
 import ai.openassistant.android.agent.screen.Bounds
+import ai.openassistant.android.agent.screen.EdgeGuard
+import ai.openassistant.android.agent.screen.Insets
 import ai.openassistant.android.agent.screen.RawNode
 import ai.openassistant.android.agent.screen.RawWindow
 import ai.openassistant.android.agent.screen.ScreenNormalizer
@@ -43,6 +45,10 @@ class AccessibilityDevicePort(
     private var nodes: List<AccessibilityNodeInfo> = emptyList() // guarded by lock; index = RawNode.handle
     private var counter = 0L
 
+    /** Coordinates of the last dispatched gesture after edge guarding (instrumentation tests). */
+    @Volatile internal var lastGesture: List<Int> = emptyList()
+        private set
+
     private val service: AccessibilityService? get() = AccessibilityBridge.service.value
 
     override fun now(): Long = SystemClock.uptimeMillis()
@@ -55,7 +61,9 @@ class AccessibilityDevicePort(
         val windows = runCatching { svc.windows }.getOrNull().orEmpty()
         val raw = if (windows.isNotEmpty()) {
             windows.map { w ->
+                val wr = Rect().also { w.getBoundsInScreen(it) }
                 RawWindow(
+                    bounds = Bounds(wr.left, wr.top, wr.right, wr.bottom),
                     id = w.id,
                     kind = kindOf(w.type),
                     layer = w.layer,
@@ -72,7 +80,7 @@ class AccessibilityDevicePort(
         }
         synchronized(lock) { nodes = collected }
         val (w, h) = screenSize(svc)
-        normalizer.normalize(raw, w, h, "s${++counter}", now(), AccessibilityBridge.foregroundActivity)
+        normalizer.normalize(raw, w, h, "s${++counter}", now(), AccessibilityBridge.foregroundActivity, svc.resources.displayMetrics.density)
     }
 
     override suspend fun perform(command: DeviceCommand): CommandResult = withContext(Dispatchers.Main) {
@@ -81,7 +89,11 @@ class AccessibilityDevicePort(
             is DeviceCommand.ClickElement -> nodeAction(command.element, AccessibilityNodeInfo.ACTION_CLICK)
             is DeviceCommand.LongPressElement -> {
                 val r = nodeAction(command.element, AccessibilityNodeInfo.ACTION_LONG_CLICK)
-                if (r is CommandResult.Rejected) gesture(svc, command.element.bounds.centerX, command.element.bounds.centerY, null, null, 650) else r
+                when {
+                    r !is CommandResult.Rejected -> r
+                    command.element.covered -> CommandResult.Rejected("The element is covered; a press there would hit another window.")
+                    else -> gesture(svc, command.element.tapX, command.element.tapY, null, null, 650)
+                }
             }
             is DeviceCommand.TapPoint -> gesture(svc, command.x, command.y, null, null, 60)
             is DeviceCommand.Swipe -> gesture(svc, command.fromX, command.fromY, command.toX, command.toY, command.durationMs)
@@ -205,8 +217,9 @@ class AccessibilityDevicePort(
             }
             if (node.performAction(generic)) return CommandResult.Dispatched
         }
-        // Gesture fallback inside the element: content moves opposite to the finger.
-        val b = element.bounds
+        // Gesture fallback inside the reachable part of the element: content moves opposite to the finger.
+        if (element.covered) return CommandResult.Rejected("The list is covered; a swipe there would hit another window.")
+        val b = element.tapRegion ?: element.bounds
         val (x1, y1, x2, y2) = when (direction) {
             ScrollDirection.Down -> listOf(b.centerX, b.top + b.height * 3 / 4, b.centerX, b.top + b.height / 4)
             ScrollDirection.Up -> listOf(b.centerX, b.top + b.height / 4, b.centerX, b.top + b.height * 3 / 4)
@@ -216,7 +229,38 @@ class AccessibilityDevicePort(
         return gesture(svc, x1, y1, x2, y2, 350)
     }
 
-    private suspend fun gesture(svc: AccessibilityService, x: Int, y: Int, toX: Int?, toY: Int?, durationMs: Long): CommandResult {
+    /**
+     * C6: the effective system-gesture strips right now — read at every dispatch, so rotation and
+     * inset changes (gesture ↔ 3-button navigation) are always current.
+     */
+    internal fun gestureStrips(svc: AccessibilityService): Triple<Int, Int, Insets> {
+        val (w, h) = screenSize(svc)
+        val reported = if (Build.VERSION.SDK_INT >= 30) {
+            svc.getSystemService(android.view.WindowManager::class.java)?.currentWindowMetrics?.windowInsets
+                ?.getInsets(android.view.WindowInsets.Type.systemGestures())
+                ?.let { Insets(it.left, it.top, it.right, it.bottom) } ?: Insets.NONE
+        } else {
+            Insets.NONE // no gesture insets API: the dp minimums apply
+        }
+        return Triple(w, h, EdgeGuard.strips(reported, svc.resources.displayMetrics.density))
+    }
+
+    private suspend fun gesture(svc: AccessibilityService, x0: Int, y0: Int, toX0: Int?, toY0: Int?, durationMs: Long): CommandResult {
+        var x = x0
+        var y = y0
+        var toX = toX0
+        var toY = toY0
+        if (toX != null && toY != null) {
+            // Every injected stroke passes here: keep its start out of the Back/Home/shade strips.
+            val (w, h, strips) = gestureStrips(svc)
+            when (val g = EdgeGuard.guard(EdgeGuard.Stroke(x, y, toX, toY), w, h, strips)) {
+                is EdgeGuard.Result.Rejected -> return CommandResult.Rejected(g.reason)
+                is EdgeGuard.Result.Ok -> {
+                    x = g.stroke.x1; y = g.stroke.y1; toX = g.stroke.x2; toY = g.stroke.y2
+                }
+            }
+        }
+        lastGesture = listOfNotNull(x, y, toX, toY)
         val path = Path().apply {
             moveTo(x.toFloat(), y.toFloat())
             if (toX != null && toY != null) lineTo(toX.toFloat(), toY.toFloat())

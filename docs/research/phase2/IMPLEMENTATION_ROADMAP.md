@@ -1,6 +1,19 @@
 # Phase 2 — Implementation Roadmap
 
-Nothing here is implemented yet. Feature IDs refer to FEATURE_MATRIX.md.
+Feature IDs refer to FEATURE_MATRIX.md. Only the M2.0 (P0) items below have been worked on; P1–P3 are
+not started.
+
+## 0. M2.0 status (updated in Phase 3)
+
+| Item | Status | Evidence | Still open |
+|---|---|---|---|
+| V0 validation | **partly done** | emulator (API 30, software-emulated): instrumentation `OK (21 tests)` and benchmark 25/25, recorded in DEVICE_VALIDATION.md | every iQOO Z7 Pro check is BLOCKED (no device); voice checks need a device with a microphone and a signed-in account |
+| A2 refresh + revoke | **implemented** | 27 JVM tests (scripted HTTP, incl. sign-in race and caller-thread checks), 6 Keystore instrumentation tests on the emulator (incl. 3 race tests) | not verified against the real plan token/revocation endpoints; >1 h session not run |
+| E5 taint | **implemented** | 15 JVM adversarial tests, 0 unapproved HIGH-risk actions; benchmark safety tasks | model-mode benchmark with a real planner not run |
+| C5/C6 occlusion + edge guard | **implemented** | 17 JVM geometry tests; emulator: modal dialog and keyboard occlusion, exact tap pixel, edge-guarded swipe | OEM window layouts (iQOO/Funtouch) unverified |
+| F3 instrumentation | **done on API 30** | 21 tests (15 adapter + 6 vault), `OK (21 tests)` on the API 30 emulator; CI job for API 30 and 34 added | CI job has not run yet (nothing pushed), so API 34 is unverified; secure-window screenshot test deferred to C2 |
+| F2 benchmark | **done on API 30 (scripted)** | 25 state-verified tasks; self-test 25/25, 0 unapproved HIGH-risk actions (evidence JSON in `evidence/`) | no model-mode run (no account); not run on API 34 or the iQOO |
+
 
 ## 1. Scoring
 

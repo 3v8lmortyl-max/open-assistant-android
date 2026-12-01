@@ -24,7 +24,7 @@ class ScreenSerializer(
             e.value?.let { append(" value=\"").append(it.take(maxLabelChars).replace("\"", "'")).append('"') }
             e.placeholder?.let { if (e.value == null) append(" hint=\"").append(it.take(maxLabelChars)).append('"') }
             e.resourceId?.let { if (e.label.isBlank() || e.editable) append(" id=").append(it) }
-            append(" @").append(norm(e.bounds.centerX, screen.width)).append(',').append(norm(e.bounds.centerY, screen.height))
+            append(" @").append(norm(e.tapX, screen.width)).append(',').append(norm(e.tapY, screen.height))
             val flags = buildList {
                 if (e.clickable) add("tap")
                 if (e.longClickable) add("longpress")
@@ -35,6 +35,8 @@ class ScreenSerializer(
                 if (e.focused) add("focused")
                 if (!e.enabled) add("disabled")
                 if (e.secret) add("secret")
+                if (e.covered) add("covered by ${coverName(e.coveredBy)}")
+                else if (e.coveredBy != null) add("partly covered")
             }
             if (flags.isNotEmpty()) append(" (").append(flags.joinToString(",")).append(')')
             append('\n')
@@ -46,6 +48,14 @@ class ScreenSerializer(
         if (extraText.isNotEmpty()) {
             append("text: ").append(extraText.joinToString(" | ") { it.take(maxLabelChars) }).append('\n')
         }
+    }
+
+    private fun coverName(kind: WindowKind?) = when (kind) {
+        WindowKind.InputMethod -> "keyboard"
+        WindowKind.AccessibilityOverlay -> "overlay"
+        WindowKind.System -> "system window"
+        WindowKind.Application -> "another window"
+        else -> "another window"
     }
 
     private fun norm(v: Int, size: Int): Int = if (size <= 0) 0 else (v.toLong() * 1000 / size).toInt().coerceIn(0, 1000)

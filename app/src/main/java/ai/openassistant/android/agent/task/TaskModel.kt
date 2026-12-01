@@ -4,6 +4,7 @@ import ai.openassistant.android.agent.action.ActionResult
 import ai.openassistant.android.agent.action.AgentAction
 import ai.openassistant.android.agent.action.PlannerDecision
 import ai.openassistant.android.agent.safety.ApprovalRequest
+import ai.openassistant.android.agent.safety.ContentSource
 import ai.openassistant.android.agent.safety.RiskAssessment
 
 /** Explicit lifecycle of one autonomous task. */
@@ -62,4 +63,9 @@ data class TaskSnapshot(
     val pendingApproval: ApprovalRequest? = null,
     val startedAtMs: Long = 0,
     val finishedAtMs: Long? = null,
+    /**
+     * Untrusted sources this task read (E5). Anything learned from a tainted task — memory notes, and
+     * skill candidates once skill learning exists — must stay unconfirmed until the user reviews it.
+     */
+    val taintSources: Set<ContentSource> = emptySet(),
 )

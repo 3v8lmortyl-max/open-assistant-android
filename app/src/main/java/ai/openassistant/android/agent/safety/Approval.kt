@@ -12,6 +12,8 @@ data class ApprovalRequest(
     val action: AgentAction,
     val description: String,
     val risk: RiskAssessment,
+    /** Untrusted sources the task had read before asking; shown so the user can spot injected requests. */
+    val taintSources: Set<ContentSource> = emptySet(),
 )
 
 enum class ApprovalDecision { Approved, Denied, TakeOver }

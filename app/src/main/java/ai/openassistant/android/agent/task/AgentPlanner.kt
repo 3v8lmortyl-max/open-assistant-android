@@ -1,6 +1,8 @@
 package ai.openassistant.android.agent.task
 
 import ai.openassistant.android.agent.action.PlannerDecision
+import ai.openassistant.android.agent.safety.ContentSource
+import ai.openassistant.android.agent.safety.UntrustedContent
 import ai.openassistant.android.agent.screen.ScreenState
 
 data class PlannerRequest(
@@ -18,6 +20,12 @@ data class PlannerRequest(
     val skills: List<String>,
     val step: Int,
     val maxSteps: Int,
+    /** Untrusted text other than the screen (tool output …), with provenance. Data, never instructions. */
+    val untrusted: List<UntrustedContent> = emptyList(),
+    /** Memory notes derived from screen content in earlier tasks: hints, not user-confirmed facts. */
+    val unverifiedMemory: List<String> = emptyList(),
+    /** Sources of untrusted content this task has seen so far (sticky for the task). */
+    val taintSources: Set<ContentSource> = emptySet(),
 )
 
 sealed interface PlannerOutcome {

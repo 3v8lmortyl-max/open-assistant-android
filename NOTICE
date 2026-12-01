@@ -20,3 +20,7 @@ see docs/research/PHASE1_RESEARCH.md for exact source paths:
   - AndroidWorld, Google Research (Apache-2.0): action vocabulary.
   - mobile-mcp, Mobile Next (Apache-2.0): compact element text format.
   - OpenClaw (MIT): echo-transcript rejection.
+  - OpenPhoneUse, joungminsung (MIT): token refresh/revocation protocol shape, prompt-injection
+    taint tracking, occlusion-aware tap points and system-gesture edge guard (concepts only;
+    independent implementations), and the benchmark design (setup, rubric, host runner).
+  - AndroidWorld (Apache-2.0) and MobileLife-Bench (MIT): state-verified task evaluation design.

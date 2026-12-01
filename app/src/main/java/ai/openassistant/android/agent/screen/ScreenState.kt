@@ -55,6 +55,8 @@ data class RawWindow(
     val title: String? = null,
     val active: Boolean = false,
     val root: RawNode?,
+    /** Window bounds on screen; when null the root node's bounds are used. */
+    val bounds: Bounds? = null,
 )
 
 /** One element the model can refer to by [ref]. */
@@ -81,8 +83,21 @@ data class UiElement(
     val value: String? = null,
     val windowId: Int = 0,
     val handle: Int = -1,
+    /**
+     * C5: where a tap reaches this element — the largest part not under a higher window (and, when
+     * possible, not on a nested control). Null means the whole [bounds].
+     */
+    val tapRegion: Bounds? = null,
+    /** No usable part of the element is reachable by touch (fully or almost fully covered). */
+    val covered: Boolean = false,
+    /** The kind of window covering it (keyboard, dialog/system, overlay), when any is. */
+    val coveredBy: WindowKind? = null,
 ) {
     val interactive: Boolean get() = clickable || longClickable || editable || scrollable || checkable
+
+    /** The point a gesture on this element should use (centre of [tapRegion]). */
+    val tapX: Int get() = (tapRegion ?: bounds).centerX
+    val tapY: Int get() = (tapRegion ?: bounds).centerY
 }
 
 enum class TreeQuality {

@@ -27,6 +27,12 @@ data class MemoryItem(
     val text: String,
     val createdAtMs: Long,
     val userApproved: Boolean = false,
+    /**
+     * Derived from content the user did not write (screen labels, tool output) in a tainted task.
+     * Such items are never confirmed user memory: they are shown to the planner as unverified hints,
+     * and a preference can never be untrusted (E5).
+     */
+    val untrusted: Boolean = false,
 )
 
 sealed interface MemoryWrite {
@@ -107,6 +113,9 @@ abstract class PolicyMemoryStore(private val maxItems: Int) : MemoryStore {
         if (item.kind == MemoryKind.Preference && !item.userApproved) {
             return MemoryWrite.Rejected("Preferences are only stored when the user asks for it.")
         }
+        if (item.untrusted && (item.kind == MemoryKind.Preference || item.userApproved)) {
+            return MemoryWrite.Rejected("Content from other apps cannot become confirmed memory.")
+        }
         if (SensitiveDataFilter.isSensitive(item.text)) return MemoryWrite.Rejected("Looks like private or secret data.")
         val items = load()
         items.removeAll { it.kind == item.kind && it.key == item.key && it.text.equals(item.text, ignoreCase = true) }
@@ -158,6 +167,7 @@ class JsonFileMemoryStore(private val file: File, maxItems: Int = 200) : PolicyM
                     text = o.getString("text"),
                     createdAtMs = o.getLong("t"),
                     userApproved = o.optBoolean("approved"),
+                    untrusted = o.optBoolean("untrusted"),
                 )
             }.toMutableList()
         }.getOrElse { mutableListOf() }
@@ -168,7 +178,8 @@ class JsonFileMemoryStore(private val file: File, maxItems: Int = 200) : PolicyM
         items.forEach {
             array.put(
                 JSONObject().put("id", it.id).put("kind", it.kind.name).put("key", it.key)
-                    .put("text", it.text).put("t", it.createdAtMs).put("approved", it.userApproved),
+                    .put("text", it.text).put("t", it.createdAtMs).put("approved", it.userApproved)
+                    .put("untrusted", it.untrusted),
             )
         }
         file.parentFile?.mkdirs()

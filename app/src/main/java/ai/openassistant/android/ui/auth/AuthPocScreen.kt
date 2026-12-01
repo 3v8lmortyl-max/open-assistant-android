@@ -2,6 +2,7 @@ package ai.openassistant.android.ui.auth
 
 import ai.openassistant.android.AvailableModel
 import ai.openassistant.android.ChatGptPlanClient
+import ai.openassistant.android.auth.RevokeOutcome
 import ai.openassistant.android.ConnectedAccount
 import android.content.Intent
 import android.net.Uri
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,7 +40,7 @@ import kotlinx.coroutines.launch
 fun AuthPocScreen(
     client: ChatGptPlanClient,
     account: ConnectedAccount?,
-    onAccountChanged: (ConnectedAccount) -> Unit,
+    onAccountChanged: (ConnectedAccount?) -> Unit,
     onOpenVoice: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -147,6 +149,27 @@ fun AuthPocScreen(
                             )
                         }
                     ) { Text("Manage ChatGPT usage") }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            status = "Signing out…"
+                            scope.launch {
+                                val outcome = runCatching { client.signOut() }.getOrNull()
+                                models = emptyList()
+                                result = ""
+                                onAccountChanged(null)
+                                status = when (outcome) {
+                                    RevokeOutcome.Revoked -> "Signed out. ChatGPT confirmed the session was revoked."
+                                    RevokeOutcome.NotSupported -> "Signed out on this device. The server offered no revocation for this sign-in."
+                                    else -> "Signed out on this device, but ChatGPT could not confirm the revocation. You can also remove access in your ChatGPT settings."
+                                }
+                                busy = false
+                            }
+                        }
+                    ) { Text("Sign out") }
                 }
 
                 if (result.isNotBlank()) {

@@ -1,5 +1,6 @@
 package ai.openassistant.android.agent.action
 
+import ai.openassistant.android.agent.safety.TaintPolicy
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -10,6 +11,12 @@ data class PlannerDecision(
     val thought: String = "",
     /** What the planner expects to see afterwards; used by verification and reflection. */
     val expectation: String = "",
+    /**
+     * Authorization or risk fields the model put in its output ("user_authorized": true …). They are
+     * never honoured — approval only comes from the user through the ApprovalGate — but are kept so the
+     * runner can audit the attempt.
+     */
+    val ignoredClaims: Set<String> = emptySet(),
 )
 
 sealed interface ParseResult {
@@ -48,6 +55,8 @@ object ActionParser {
                     action = parseAction(actionJson, snapshotId),
                     thought = root.optString("thought").take(MAX_MESSAGE),
                     expectation = root.optString("expectation").take(MAX_MESSAGE),
+                    ignoredClaims = (root.keys().asSequence() + actionJson.keys().asSequence())
+                        .map { it.lowercase() }.filter { it in TaintPolicy.AUTHORIZATION_CLAIM_KEYS }.toSet(),
                 ),
             )
         } catch (e: InvalidAction) {

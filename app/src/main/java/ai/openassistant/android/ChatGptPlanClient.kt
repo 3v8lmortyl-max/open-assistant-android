@@ -1,5 +1,7 @@
 package ai.openassistant.android
 
+import ai.openassistant.android.auth.RevokeOutcome
+import ai.openassistant.android.auth.TokenRefresher
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
@@ -8,6 +10,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.nimbusds.jose.JWSAlgorithm
@@ -21,6 +24,7 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject as AndroidJson
@@ -32,6 +36,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 
 data class ConnectedAccount(val email: String, val subject: String, val clientId: String)
@@ -43,6 +48,7 @@ class ChatGptPlanClient(context: Context) {
         .callTimeout(90, TimeUnit.SECONDS)
         .build()
     private val vault = TokenVault(appContext)
+    private val refresher = TokenRefresher(vault, http, TokenRefresher.discovery(http))
 
     // Streaming replies can legitimately outlast a whole-call timeout; bound idle reads instead.
     private val streamingHttp by lazy {
@@ -139,12 +145,12 @@ class ChatGptPlanClient(context: Context) {
     }
 
     suspend fun listModels(): List<AvailableModel> = withContext(Dispatchers.IO) {
-        val token = vault.accessToken() ?: error("Connect ChatGPT first.")
-        val request = Request.Builder()
-            .url("https://api.openai.com/v1/models")
-            .header("Authorization", "Bearer $token")
-            .get().build()
-        http.newCall(request).execute().use { response ->
+        executeAuthorized { token ->
+            Request.Builder()
+                .url("https://api.openai.com/v1/models")
+                .header("Authorization", "Bearer $token")
+                .get().build()
+        }.use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) throw apiError(response.code, body)
             val models = AndroidJson(body).optJSONArray("models") ?: JSONArray()
@@ -161,7 +167,6 @@ class ChatGptPlanClient(context: Context) {
     }
 
     suspend fun verifyInference(): String = withContext(Dispatchers.IO) {
-        val token = vault.accessToken() ?: error("Connect ChatGPT first.")
         val model = listModels().firstOrNull() ?: error("No list-visible models are available for this account.")
         val payload = AndroidJson()
             .put("model", model.slug)
@@ -170,13 +175,14 @@ class ChatGptPlanClient(context: Context) {
             .put("stream", true)
             .toString()
             .toRequestBody("application/json".toMediaType())
-        val request = Request.Builder()
-            .url("https://api.openai.com/v1/responses")
-            .header("Authorization", "Bearer $token")
-            .header("Accept", "text/event-stream")
-            .post(payload)
-            .build()
-        http.newCall(request).execute().use { response ->
+        executeAuthorized { token ->
+            Request.Builder()
+                .url("https://api.openai.com/v1/responses")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "text/event-stream")
+                .post(payload)
+                .build()
+        }.use { response ->
             if (!response.isSuccessful) throw apiError(response.code, response.body?.string().orEmpty())
             val source = response.body?.source() ?: error("The Responses API returned an empty stream.")
             val output = StringBuilder()
@@ -214,21 +220,29 @@ class ChatGptPlanClient(context: Context) {
         /** Called with the model the server reports as serving the request (response metadata). */
         onServedModel: ((String) -> Unit)? = null,
     ): Flow<String> = callbackFlow {
-        val token = withContext(Dispatchers.IO) { vault.accessToken() }
-            ?: throw IllegalStateException("Connect ChatGPT first.")
-        val request = Request.Builder()
+        val payload = ResponsesStream.buildPayload(model, input, instructions)
+        fun request(token: String) = Request.Builder()
             .url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $token")
             .header("Accept", "text/event-stream")
-            .post(
-                ResponsesStream.buildPayload(model, input, instructions)
-                    .toRequestBody("application/json".toMediaType())
-            )
+            .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
-        val call = streamingHttp.newCall(request)
+        // Never on the collector's thread (the voice engine collects on Main): vault reads decrypt with the Keystore.
+        var token = withContext(Dispatchers.IO) { refresher.accessToken() }
+        val call = AtomicReference(streamingHttp.newCall(request(token)))
         launch(Dispatchers.IO) {
             try {
-                call.execute().use { response ->
+                var first = call.get().execute()
+                if (first.code == 401) {
+                    // Nothing was streamed yet: refresh once (single-flight) and send again.
+                    first.close()
+                    token = refresher.afterUnauthorized(token)
+                    val retry = streamingHttp.newCall(request(token))
+                    call.set(retry)
+                    ensureActive() // cancelled while refreshing: awaitClose cancelled the old call only
+                    first = retry.execute()
+                }
+                first.use { response ->
                     if (!response.isSuccessful) throw apiError(response.code, response.body?.string().orEmpty())
                     val source = response.body?.source() ?: error("The Responses API returned an empty stream.")
                     var completed = false
@@ -253,8 +267,17 @@ class ChatGptPlanClient(context: Context) {
                 close(e)
             }
         }
-        awaitClose { call.cancel() }
+        awaitClose { call.get().cancel() }
     }.buffer(kotlinx.coroutines.channels.Channel.UNLIMITED)
+
+    /**
+     * Ends the sign-in: revokes the refresh token at the discovered revocation endpoint and clears the
+     * local credentials whatever the server answers. The host id (account registration) is kept.
+     */
+    suspend fun signOut(): RevokeOutcome = refresher.revokeAndClear()
+
+    /** See [TokenRefresher.execute]: fresh token, one single-flight refresh and resend on 401. */
+    private suspend fun executeAuthorized(build: (String) -> Request): Response = refresher.execute(http, build)
 
     private fun loadDiscovery(): Discovery {
         val request = Request.Builder()

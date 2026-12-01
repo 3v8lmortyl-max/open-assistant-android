@@ -56,7 +56,13 @@ Started from the **Agent** screen after enabling the Open Assistant accessibilit
 - Local memory (approved preferences, app knowledge, episodes), skills (`check_wifi`) and a tool
   registry
 
-Run the unit tests with `gradle :app:testDebugUnitTest` (130 tests).
+M2.0 hardening (P0): token refresh with rotation and revocation on **Sign out**; prompt-injection
+taint tracking (text from other apps can never approve anything or become confirmed memory);
+taps only on the uncovered part of a control; swipes kept out of the system gesture strips.
+
+Run the unit tests with `gradle :app:testDebugUnitTest` (189 tests). Instrumentation tests and the
+state-verified benchmark need an emulator or device: `gradle :app:connectedDebugAndroidTest` and
+`python3 bench/run_bench.py` (see [TESTING.md](docs/TESTING.md), [BENCHMARK.md](docs/BENCHMARK.md)).
 
 Docs: [ARCHITECTURE.md](docs/ARCHITECTURE.md), [VOICE_ENGINE.md](docs/VOICE_ENGINE.md),
 [research report](docs/research/PHASE1_RESEARCH.md), [NOTICE](NOTICE).

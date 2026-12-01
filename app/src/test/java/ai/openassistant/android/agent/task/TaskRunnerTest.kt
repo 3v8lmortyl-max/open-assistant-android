@@ -112,8 +112,9 @@ class TaskRunnerTest {
     @Test
     fun skillToolAnswersTheWifiQuestionDeterministically() = runTest {
         val planner = ScriptedPlanner { r ->
-            if (r.hints.any { it.contains("skill.check_wifi returned") }) {
-                """{"action":{"action_type":"answer","text":"${r.hints.first { it.contains("returned") }.substringAfter("returned: ").replace("\"", "'")}"}}"""
+            // E5: tool output now reaches the planner as untrusted content with provenance, not as feedback.
+            if (r.untrusted.any { it.origin == "skill.check_wifi" }) {
+                """{"action":{"action_type":"answer","text":"${r.untrusted.first { it.origin == "skill.check_wifi" }.text.replace("\"", "'")}"}}"""
             } else {
                 """{"action":{"action_type":"use_tool","tool":"skill.check_wifi","args":{}}}"""
             }

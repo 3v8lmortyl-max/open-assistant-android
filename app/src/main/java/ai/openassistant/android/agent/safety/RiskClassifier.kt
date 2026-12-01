@@ -38,6 +38,8 @@ object RiskClassifier {
     private val sendWords = listOf("send", "post", "publish", "reply", "share", "tweet", "comment", "submit", "forward", "call", "发送", "发布", "回复", "评论", "转发", "提交", "拨打")
     private val deleteWords = listOf("delete", "remove", "erase", "clear all", "clear data", "uninstall", "factory reset", "reset", "discard", "empty trash", "删除", "移除", "清空", "卸载", "撤回", "恢复出厂")
     private val accountWords = listOf("sign out", "log out", "logout", "delete account", "close account", "deactivate", "退出登录", "注销")
+    /** Installing software changes what can run on the phone (E5: web pages asking to "install" this). */
+    private val installWords = listOf("install", "install now", "安装")
     private val securityWords = listOf("password", "passcode", "screen lock", "fingerprint", "face unlock", "two-factor", "2-step", "security", "encryption", "developer options", "usb debugging", "install unknown apps", "device admin", "密码", "锁屏", "指纹", "安全")
 
     private val changeVerbs = listOf("change", "remove", "set", "turn off", "turn on", "disable", "enable", "add", "update", "修改", "更改", "关闭", "开启")
@@ -115,6 +117,7 @@ object RiskClassifier {
         match(accountWords)?.let { return SideEffect.ModifiesAccount to it }
         match(payWords)?.let { return SideEffect.MakesPayment to it }
         match(deleteWords)?.let { return SideEffect.DeletesData to it }
+        match(installWords)?.let { return SideEffect.ChangesSecurity to it }
         match(sendWords)?.let { return (if (it == "post" || it == "publish" || it == "发布") SideEffect.PostsContent else SideEffect.SendsMessage) to it }
         return null
     }
@@ -131,7 +134,7 @@ object RiskClassifier {
         SideEffect.MakesPayment -> "spend money"
         SideEffect.DeletesData -> "delete data"
         SideEffect.ModifiesAccount -> "change your account"
-        SideEffect.ChangesSecurity -> "change a security setting"
+        SideEffect.ChangesSecurity -> "change a security setting or install software"
         SideEffect.None -> "act"
     }
 
