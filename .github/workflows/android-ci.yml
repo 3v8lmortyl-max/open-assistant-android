@@ -22,8 +22,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.13"
+      # The action's default packages include the obsolete "tools" package, which no longer exists.
       - uses: android-actions/setup-android@v3
-        continue-on-error: true
+        with:
+          packages: platform-tools
       - name: Install Android SDK
         run: |
           SDKMANAGER=/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager
@@ -88,6 +90,8 @@ jobs:
       # Provides cmdline-tools/16.0/bin/sdkmanager used below (the runner's preinstalled one is rejected).
       # No continue-on-error: the job must fail here, clearly, if SDK setup fails.
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Install Android SDK
         run: |
           SDKMANAGER=/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager
