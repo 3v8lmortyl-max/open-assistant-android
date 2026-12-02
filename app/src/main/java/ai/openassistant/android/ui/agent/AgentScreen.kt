@@ -8,8 +8,12 @@ import ai.openassistant.android.agent.task.StepRecord
 import ai.openassistant.android.agent.task.TaskRunner
 import ai.openassistant.android.agent.task.TaskSnapshot
 import ai.openassistant.android.agent.task.TaskState
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,6 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -48,10 +56,19 @@ fun AgentScreen(onBack: () -> Unit, viewModel: AgentViewModel = viewModel()) {
     val approval by viewModel.pendingApproval.collectAsStateWithLifecycle()
     val enabled by viewModel.serviceEnabled.collectAsStateWithLifecycle()
     val audit by viewModel.auditTrail.collectAsStateWithLifecycle()
+    val listening by viewModel.listening.collectAsStateWithLifecycle()
+    val heard by viewModel.heard.collectAsStateWithLifecycle()
+    val voiceError by viewModel.voiceError.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) viewModel.listen() else viewModel.onMicrophonePermissionDenied()
+    }
     var goal by rememberSaveable { mutableStateOf("") }
     var showLog by rememberSaveable { mutableStateOf(false) }
     val running = task?.state?.isTerminal == false
+    // What was heard fills the box, so the user sees it (and a misheard word is visible before it matters).
+    LaunchedEffect(heard) { if (heard.isNotBlank()) goal = heard }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.cancelListening() }
 
     Surface(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -64,7 +81,7 @@ fun AgentScreen(onBack: () -> Unit, viewModel: AgentViewModel = viewModel()) {
                         Text("Phone agent", style = MaterialTheme.typography.titleLarge)
                         Text("Experimental · tasks you start, with your approval", style = MaterialTheme.typography.labelMedium)
                     }
-                    TextButton(onClick = onBack) { Text("Voice") }
+                    TextButton(onClick = { viewModel.cancelListening(); onBack() }) { Text("Voice") }
                 }
             }
             if (!enabled) {
@@ -85,6 +102,13 @@ fun AgentScreen(onBack: () -> Unit, viewModel: AgentViewModel = viewModel()) {
             }
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            if (granted || listening) viewModel.listen() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        enabled = enabled && (!running || listening),
+                    ) { Text(if (listening) "Listening… tap when done" else "Speak a task") }
                     Button(onClick = { viewModel.run(goal) }, enabled = enabled && !running && goal.isNotBlank()) { Text("Start") }
                     if (running) {
                         FilledTonalButton(onClick = viewModel::cancel) { Text("Stop") }
@@ -93,6 +117,14 @@ fun AgentScreen(onBack: () -> Unit, viewModel: AgentViewModel = viewModel()) {
                         } else {
                             OutlinedButton(onClick = viewModel::takeOver) { Text("Take over") }
                         }
+                    }
+                }
+            }
+            voiceError?.let { message ->
+                item {
+                    Row {
+                        Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = viewModel::dismissVoiceError) { Text("OK") }
                     }
                 }
             }
