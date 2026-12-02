@@ -7,7 +7,6 @@ import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.FileInputStream
 
 /**
  * Test-only helpers. Shell commands go through the instrumentation's UiAutomation (the
@@ -21,9 +20,20 @@ object A11yTestSupport {
         InstrumentationRegistry.getInstrumentation().getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
     }
 
-    fun shell(command: String): String {
+    /** Default limit for one shell command; every command used by the tests finishes in well under a second. */
+    const val SHELL_TIMEOUT_MS = 30_000L
+
+    /**
+     * Runs [command] and returns its output. Reading the output blocks until the command closes it, so
+     * the read is bounded: past [timeoutMs] this fails with the command and the blocked stacks. The
+     * helper thread owns the stream (AutoCloseInputStream) and closes it itself, so there is no
+     * cross-thread close of a file descriptor that may be in use.
+     */
+    fun shell(command: String, timeoutMs: Long = SHELL_TIMEOUT_MS): String {
         val pfd: ParcelFileDescriptor = automation.executeShellCommand(command)
-        return FileInputStream(pfd.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }.also { pfd.close() }
+        return Bounded.call("shell '$command'", timeoutMs) {
+            ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
     }
 
     fun enableService(timeoutMs: Long = 60_000) {

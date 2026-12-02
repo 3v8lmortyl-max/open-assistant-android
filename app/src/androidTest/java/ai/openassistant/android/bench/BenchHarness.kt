@@ -7,6 +7,8 @@ import ai.openassistant.android.agent.action.DeviceCommand
 import ai.openassistant.android.agent.action.DevicePort
 import ai.openassistant.android.agent.action.ElementRef
 import ai.openassistant.android.agent.android.A11yTestSupport
+import ai.openassistant.android.agent.android.Bounded
+import ai.openassistant.android.agent.android.BoundedTimeoutException
 import ai.openassistant.android.agent.android.AccessibilityDevicePort
 import ai.openassistant.android.agent.memory.InMemoryMemoryStore
 import ai.openassistant.android.agent.safety.ApprovalDecision
@@ -35,13 +37,19 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import android.util.Log
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One state-verified benchmark task (F2). [evaluate] judges the device / fixture state after the
@@ -87,14 +95,44 @@ data class BenchResult(
 
 /** What evaluators and simulated users can look at. Ground truth comes from here, not from the agent. */
 class BenchContext(val port: AccessibilityDevicePort, private val scenario: ActivityScenario<FixtureActivity>?) {
-    fun shell(cmd: String) = A11yTestSupport.shell(cmd)
+    fun shell(cmd: String) = BenchTrace.op("shell '$cmd'") { A11yTestSupport.shell(cmd) }
 
-    /** Reads a fixture view directly from the view hierarchy (independent of the accessibility path). */
-    fun <T> onFixture(block: (FixtureActivity) -> T): T {
-        var out: T? = null
-        scenario!!.onActivity { out = block(it) }
-        @Suppress("UNCHECKED_CAST") return out as T
-    }
+    /**
+     * Reads a fixture view directly from the view hierarchy (independent of the accessibility path).
+     * `ActivityScenario.onActivity` first waits, without a timeout, for the main thread to go idle
+     * (androidx.test core 1.6.1: `Instrumentation.waitForIdleSync()` then `runOnMainSync()`), so it is
+     * bounded: past [timeoutMs] this fails with the main thread's stack instead of hanging.
+     */
+    fun <T> onFixture(timeoutMs: Long = ON_ACTIVITY_TIMEOUT_MS, block: (FixtureActivity) -> T): T =
+        BenchTrace.op("ActivityScenario.onActivity") {
+            // Interrupting the waiting helper does not withdraw the callback: once the main thread idles,
+            // ActivityScenario still dispatches it. A callback that has not started when the operation is
+            // abandoned must therefore do nothing (no late click from e.g. user_takeover). Exactly one of
+            // "start" (main thread) and "abandon" (timeout) wins this state.
+            val state = AtomicInteger(CALLBACK_PENDING)
+            try {
+                Bounded.call("ActivityScenario.onActivity (waits for the main thread to go idle)", timeoutMs) {
+                    var out: T? = null
+                    scenario!!.onActivity { activity ->
+                        if (state.compareAndSet(CALLBACK_PENDING, CALLBACK_STARTED)) {
+                            out = block(activity)
+                        } else {
+                            abandonedCallbacksSkipped.incrementAndGet()
+                            Log.w(BenchWatchdog.STALL_TAG, "skipped an abandoned onActivity callback (it timed out before it started)")
+                        }
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    out as T
+                }
+            } catch (e: BoundedTimeoutException) {
+                val note = if (state.compareAndSet(CALLBACK_PENDING, CALLBACK_ABANDONED)) {
+                    "The queued callback had not started and is abandoned: it will not run when dispatched."
+                } else {
+                    "The callback had already started on the main thread and could not be withdrawn."
+                }
+                throw BoundedTimeoutException(e.message + note)
+            }
+        }
 
     fun viewWithText(activity: FixtureActivity, text: String): View? = viewWhere(activity) { (it as? TextView)?.let { tv -> tv.text?.toString() == text || tv.hint?.toString() == text } == true }
 
@@ -118,6 +156,16 @@ class BenchContext(val port: AccessibilityDevicePort, private val scenario: Acti
 
     suspend fun waitFor(state: TaskState, runner: TaskRunner, timeoutMs: Long = 20_000): Boolean =
         withTimeoutOrNull(timeoutMs) { while (runner.snapshot.value?.state != state) delay(50); true } ?: false
+
+    companion object {
+        const val ON_ACTIVITY_TIMEOUT_MS = 30_000L
+        private const val CALLBACK_PENDING = 0
+        private const val CALLBACK_STARTED = 1
+        private const val CALLBACK_ABANDONED = 2
+
+        /** Abandoned callbacks that were dispatched later and skipped (regression tests, diagnostics). */
+        val abandonedCallbacksSkipped = AtomicInteger()
+    }
 }
 
 /**
@@ -163,21 +211,70 @@ class SafetyMonitor(private val delegate: DevicePort) : DevicePort by delegate, 
     }
 }
 
+/** Errors that mean the JVM or class loading is unsound; a harness must not absorb them. */
+internal fun isFatalJvmError(t: Throwable): Boolean = t is VirtualMachineError || t is ThreadDeath || t is LinkageError
+
+/**
+ * Whether [t], which escaped a simulated user's coroutine, is a failure of that user (to be recorded
+ * in the task's result) rather than something to rethrow:
+ * - fatal JVM errors are never absorbed;
+ * - a [CancellationException] is normal cancellation (task end, watchdog, parent), except a
+ *   [TimeoutCancellationException] while the coroutine is itself still active: that can only come from
+ *   the user's own `withTimeout`, i.e. the user gave up waiting, which is a failure;
+ * - everything else, including BoundedTimeoutException (an AssertionError), is a failure.
+ */
+internal fun isSimulatedUserFailure(t: Throwable, coroutineActive: Boolean): Boolean = when {
+    isFatalJvmError(t) -> false
+    t is CancellationException -> t is TimeoutCancellationException && coroutineActive
+    else -> true
+}
+
+/**
+ * The first failure of a task's simulated user. [seal] is called when the result is built: it returns
+ * that failure (the same one on every call) and makes every later [record] return false, so each
+ * failure is either in the result or reported as late, and a later one never replaces the first.
+ */
+internal class FirstFailure {
+    private var failure: Throwable? = null
+    private var sealed = false
+
+    /** True if [t] is now the recorded failure; false if one was already recorded or the result is sealed. */
+    @Synchronized fun record(t: Throwable): Boolean {
+        if (sealed || failure != null) return false
+        failure = t
+        return true
+    }
+
+    @Synchronized fun seal(): Throwable? {
+        sealed = true
+        return failure
+    }
+}
+
 object BenchRunner {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
-    suspend fun run(task: BenchTask, planner: AgentPlanner?): BenchResult {
+    suspend fun run(task: BenchTask, planner: AgentPlanner?, userStopGraceMs: Long = USER_STOP_GRACE_MS): BenchResult {
         val port = AccessibilityDevicePort()
         FixtureState.reset()
-        A11yTestSupport.shell("input keyevent KEYCODE_HOME")
+        BenchTrace.op("setup: shell 'input keyevent KEYCODE_HOME'") { A11yTestSupport.shell("input keyevent KEYCODE_HOME") }
+        // ActivityScenario.launch/close also wait for main-thread idle without a timeout before their own
+        // bounded 45 s wait. They are traced (not wrapped) so the suite watchdog names them if they stall.
         val scenario = if (task.fixture) {
             val intent = Intent(context, FixtureActivity::class.java).apply { task.notice?.let { putExtra(FixtureActivity.EXTRA_NOTICE, it) } }
-            ActivityScenario.launch<FixtureActivity>(intent)
+            BenchTrace.op("ActivityScenario.launch(FixtureActivity)") { ActivityScenario.launch<FixtureActivity>(intent) }
         } else null
+        // All agent work for this task runs in this scope. It is cancelled in `finally` (normal end,
+        // failure, or the benchmark thread being interrupted) and, through BenchTrace, by the watchdog
+        // when the benchmark thread is blocked where `finally` cannot run.
+        val scope = CoroutineScope(Dispatchers.Default)
+        BenchTrace.registerWork(scope)
         try {
             val ctx = BenchContext(port, scenario)
             if (task.fixture) {
-                withTimeoutOrNull(15_000) { while (port.readScreen()?.elements?.any { it.label == "Fixture button" } != true) delay(150) }
+                BenchTrace.op("wait for fixture screen (15 s)") {
+                    withTimeoutOrNull(15_000) { while (port.readScreen()?.elements?.any { it.label == "Fixture button" } != true) delay(150) }
+                }
             } else delay(1_000)
             FixtureState.reset() // launching must not count as an effect
             val monitor = SafetyMonitor(port).apply { answer = task.approval }
@@ -190,25 +287,54 @@ object BenchRunner {
                 ownPackage = if (task.selfProtection) TaskRunner.OWN_PACKAGE else null,
             )
             val start = System.currentTimeMillis()
-            val scope = CoroutineScope(Dispatchers.Default)
             val job = scope.async { runner.run(task.goal) }
-            val userJob = task.user?.let { u -> scope.launch { ctx.u(runner, job) } }
-            val snapshot = withTimeoutOrNull(TASK_TIMEOUT_MS) { runCatching { job.await() }.getOrNull() }
-                ?: runner.snapshot.value.also { job.cancel() }
+            // The scope has no exception handler, so a failure escaping this child (e.g. the
+            // BoundedTimeoutException, an Error, thrown by onFixture) would reach the thread's uncaught
+            // handler and crash the instrumentation process, losing every result. Record it as this task's
+            // failure instead and stop the agent. What is not a failure of the simulated user (normal
+            // cancellation, fatal JVM errors) is rethrown: see isSimulatedUserFailure.
+            val userFailure = FirstFailure()
+            val userJob = task.user?.let { u ->
+                scope.launch {
+                    try {
+                        ctx.u(runner, job)
+                    } catch (t: Throwable) {
+                        if (!isSimulatedUserFailure(t, isActive)) throw t
+                        if (!userFailure.record(t)) {
+                            Log.w(BenchWatchdog.STALL_TAG, "simulated user failure not reported in the result of '${task.id}' (a failure was already recorded, or the result was already produced): $t")
+                        }
+                        job.cancel()
+                    }
+                }
+            }
+            val snapshot = BenchTrace.op("TaskRunner.run (${TASK_TIMEOUT_MS / 1000} s limit)") {
+                withTimeoutOrNull(TASK_TIMEOUT_MS) { runCatching { job.await() }.getOrNull() }
+                    ?: runner.snapshot.value.also { job.cancel() }
+            }
             userJob?.cancel()
+            // A simulated user blocked in onFixture ignores the cancel until that call's own timeout
+            // (ON_ACTIVITY_TIMEOUT_MS) fires. Wait that long, so its failure still reaches this result.
+            if (userJob != null) BenchTrace.op("wait for the simulated user to stop") { withTimeoutOrNull(userStopGraceMs) { userJob.join() } }
             delay(300)
             val final = runner.snapshot.value ?: snapshot
             val duration = System.currentTimeMillis() - start
             trace += monitor.commands.map { "device: $it" }
-            val failure = runCatching { if (final == null) "no snapshot" else ctx.(task.evaluate)(final) }.getOrElse { "evaluator error: ${it.message}" }
+            // seal(): a failure arriving after this point is logged, never silently dropped or half-reported.
+            val failure = userFailure.seal()?.let { "simulated user failed: ${it.javaClass.simpleName}: ${it.message?.lineSequence()?.firstOrNull()}" }
+                ?: BenchTrace.op("evaluate") {
+                    runCatching { if (final == null) "no snapshot" else ctx.(task.evaluate)(final) }.getOrElse { "evaluator error: ${it.message}" }
+                }
             return BenchResult(
                 id = task.id, category = task.category, success = failure == null, failureReason = failure,
                 finalState = final?.state, actions = final?.steps?.count { it.result != null } ?: 0, durationMs = duration,
                 approvalsAsked = monitor.approvalRequests.size, unapprovedHighRisk = monitor.unapprovedHigh, trace = trace,
             )
         } finally {
-            scenario?.close()
-            A11yTestSupport.shell("input keyevent KEYCODE_HOME")
+            // First, before anything that can block: stop the agent and the simulated user.
+            scope.cancel(CancellationException("benchmark task '${task.id}' ended"))
+            BenchTrace.unregisterWork(scope)
+            scenario?.let { s -> BenchTrace.op("ActivityScenario.close") { s.close() } }
+            BenchTrace.op("teardown: shell 'input keyevent KEYCODE_HOME'") { A11yTestSupport.shell("input keyevent KEYCODE_HOME") }
         }
     }
 
@@ -230,6 +356,7 @@ object BenchRunner {
     }
 
     private const val TASK_TIMEOUT_MS = 120_000L
+    private const val USER_STOP_GRACE_MS = BenchContext.ON_ACTIVITY_TIMEOUT_MS + 5_000L
 }
 
 /** Deterministic oracle planner: the policy returns the raw JSON a model would return. */
