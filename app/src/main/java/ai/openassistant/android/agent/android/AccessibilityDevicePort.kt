@@ -150,17 +150,7 @@ class AccessibilityDevicePort(
         else -> WindowKind.Other
     }
 
-    @Suppress("DEPRECATION")
-    private fun screenSize(svc: AccessibilityService): Pair<Int, Int> {
-        val wm = svc.getSystemService(android.view.WindowManager::class.java)
-        return if (Build.VERSION.SDK_INT >= 30 && wm != null) {
-            val b = wm.currentWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            val m = svc.resources.displayMetrics
-            m.widthPixels to m.heightPixels
-        }
-    }
+    private fun screenSize(svc: AccessibilityService): Pair<Int, Int> = screenSizeOf(svc)
 
     // --- Acting ---
 
@@ -326,5 +316,18 @@ class AccessibilityDevicePort(
     private companion object {
         const val MAX_DEPTH = 80
         const val MAX_NODES = 2_500
+    }
+}
+
+/** Full screen size in pixels, the space accessibility bounds are in. */
+@Suppress("DEPRECATION")
+internal fun screenSizeOf(svc: AccessibilityService): Pair<Int, Int> {
+    val wm = svc.getSystemService(android.view.WindowManager::class.java)
+    return if (Build.VERSION.SDK_INT >= 30 && wm != null) {
+        val b = wm.currentWindowMetrics.bounds
+        b.width() to b.height()
+    } else {
+        val m = svc.resources.displayMetrics
+        m.widthPixels to m.heightPixels
     }
 }

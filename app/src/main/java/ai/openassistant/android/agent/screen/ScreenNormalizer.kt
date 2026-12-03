@@ -153,6 +153,21 @@ class ScreenNormalizer(
         }
     }
 
+    /**
+     * Role, label and resource id of one node exactly as [normalize] gives its element. Teach mode
+     * records the node a user tapped with this, so a replay finds it again by the same label.
+     */
+    fun identify(node: RawNode): ElementIdentity = ElementIdentity(
+        role = roleOf(node),
+        label = when {
+            node.password -> "password field"
+            // A field's text is what was typed; its placeholder is what identifies it.
+            node.editable -> node.hintText?.trim().orEmpty()
+            else -> ownLabel(node) ?: if (node.clickable || node.longClickable) aggregateLabel(node) else ""
+        },
+        resourceId = node.viewId?.substringAfter(":id/")?.takeIf { it.isNotBlank() },
+    )
+
     private fun inside(inner: Bounds, outer: Bounds) =
         inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
 
@@ -229,3 +244,5 @@ class ScreenNormalizer(
         const val MIN_TAP_DP = 8
     }
 }
+
+data class ElementIdentity(val role: String, val label: String, val resourceId: String?)

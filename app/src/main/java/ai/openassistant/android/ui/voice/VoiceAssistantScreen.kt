@@ -14,8 +14,30 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
+import ai.openassistant.android.ui.theme.AppIcons
+import ai.openassistant.android.ui.theme.AppTheme
+import ai.openassistant.android.ui.theme.AssistantOrb
+import ai.openassistant.android.ui.theme.AuroraBackground
+import ai.openassistant.android.ui.theme.Brand
+import ai.openassistant.android.ui.theme.BrandMark
+import ai.openassistant.android.ui.theme.GlassCard
+import ai.openassistant.android.ui.theme.GlassIconButton
+import ai.openassistant.android.ui.theme.OrbMode
+import ai.openassistant.android.ui.theme.ToggleChip
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -46,6 +68,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,6 +124,8 @@ fun VoiceAssistantScreen(
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.onAppBackgrounded() }
+    // Leaving the tab (Agent, Account) stops listening and speech, as the old "Agent" button did.
+    DisposableEffect(Unit) { onDispose { viewModel.stop() } }
 
     VoiceAssistantContent(
         state = state,
@@ -123,7 +148,7 @@ fun VoiceAssistantScreen(
 }
 
 @Composable
-private fun VoiceAssistantContent(
+internal fun VoiceAssistantContent(
     state: ConversationState,
     servedModel: String?,
     permanentlyDenied: Boolean,
@@ -137,28 +162,33 @@ private fun VoiceAssistantContent(
     onOpenAgent: () -> Unit,
     onOpenAppSettings: () -> Unit,
 ) {
-    Surface(modifier = Modifier.fillMaxSize()) {
+    val empty = state.turns.isEmpty() && state.partialTranscript.isBlank() && state.pendingUserText.isNullOrBlank() && state.responseText.isBlank()
+    AuroraBackground {
         Column(
-            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                BrandMark()
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Open Assistant", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "Using ChatGPT plan" + (servedModel?.let { " · $it" } ?: ""),
+                        "ChatGPT plan" + (servedModel?.let { " · $it" } ?: ""),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
                 if (state.turns.isNotEmpty() && !state.phase.isActive) {
-                    TextButton(onClick = onClear) { Text("Clear") }
+                    GlassIconButton(AppIcons.Clear, "Clear conversation", onClear, size = 42.dp)
                 }
-                TextButton(onClick = onOpenAgent) { Text("Agent") }
-                TextButton(onClick = onOpenAccount) { Text("Account") }
             }
 
-            Conversation(state = state, modifier = Modifier.weight(1f).fillMaxWidth())
+            if (empty) {
+                Greeting(modifier = Modifier.weight(1f).fillMaxWidth())
+            } else {
+                Conversation(state = state, modifier = Modifier.weight(1f).fillMaxWidth())
+            }
 
             state.error?.let { error ->
                 ErrorCard(
@@ -171,37 +201,61 @@ private fun VoiceAssistantContent(
                 )
             }
 
-            Text(
-                text = statusText(state),
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-            )
-            interruptionText(state)?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                )
-            }
+            ControlDock(state = state, large = empty, onMic = onMic, onStop = onStop, onHandsFreeChange = onHandsFreeChange, onVoiceInterruptChange = onVoiceInterruptChange)
+        }
+    }
+}
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+@Composable
+private fun Greeting(modifier: Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("How can I help?", style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Tap the orb and talk. Interrupt me any time.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun ControlDock(
+    state: ConversationState,
+    large: Boolean,
+    onMic: () -> Unit,
+    onStop: () -> Unit,
+    onHandsFreeChange: (Boolean) -> Unit,
+    onVoiceInterruptChange: (Boolean) -> Unit,
+) {
+    val orbSize by animateDpAsState(if (large) 230.dp else 128.dp, tween(450), label = "orbSize")
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        AnimatedContent(targetState = statusText(state), transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) }, label = "status") { text ->
+            Text(text, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        interruptionText(state)?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline, textAlign = TextAlign.Center)
+        }
+        // The Stop button sits on the orb's edge, so the chip row below never has to make room for it.
+        Box(Modifier.size(orbSize + 24.dp), contentAlignment = Alignment.Center) {
+            MicOrb(phase = state.phase, level = state.inputLevel, size = orbSize, onClick = onMic)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = state.phase.isActive,
+                modifier = Modifier.align(Alignment.BottomEnd),
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
             ) {
-                Column(modifier = Modifier.width(96.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Switch(checked = state.handsFree, onCheckedChange = onHandsFreeChange)
-                    Text("Hands-free", style = MaterialTheme.typography.labelSmall)
-                }
-                MicButton(phase = state.phase, level = state.inputLevel, onClick = onMic)
-                Column(modifier = Modifier.width(96.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    FilledTonalButton(onClick = onStop, enabled = state.phase.isActive) { Text("Stop") }
-                    Switch(checked = state.voiceInterruptEnabled, onCheckedChange = onVoiceInterruptChange)
-                    Text("Voice interrupt", style = MaterialTheme.typography.labelSmall)
-                }
+                GlassIconButton(AppIcons.Stop, "Stop", onStop, size = 46.dp, tint = MaterialTheme.colorScheme.error)
             }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ToggleChip("Hands-free", state.handsFree, onHandsFreeChange)
+            ToggleChip("Voice interrupt", state.voiceInterruptEnabled, onVoiceInterruptChange)
         }
     }
 }
@@ -220,18 +274,7 @@ private fun Conversation(state: ConversationState, modifier: Modifier) {
         if (itemCount > 0) listState.animateScrollToItem(itemCount - 1)
     }
 
-    if (itemCount == 0) {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            Text(
-                "Tap the microphone and start talking.",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        return
-    }
-
-    LazyColumn(modifier = modifier, state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyColumn(modifier = modifier, state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         items(state.turns.flatMap(::bubblesFor)) { bubble -> MessageBubble(bubble) }
         if (liveUser != null) {
             item(key = "live-user") {
@@ -253,18 +296,42 @@ private fun bubblesFor(turn: ChatTurn): List<Bubble> = buildList {
 
 @Composable
 private fun MessageBubble(bubble: Bubble) {
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = if (bubble.fromUser) Alignment.CenterEnd else Alignment.CenterStart) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = if (bubble.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.widthIn(max = 320.dp),
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+    val x = AppTheme.extras
+    if (bubble.fromUser) {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            val shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 6.dp)
+            Box(
+                Modifier
+                    .widthIn(max = 300.dp)
+                    .clip(shape)
+                    .background(Brush.linearGradient(listOf(Brand.Sky.copy(alpha = 0.9f), Brand.Violet.copy(alpha = 0.9f))))
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+            ) {
                 Text(
                     bubble.text,
                     style = MaterialTheme.typography.bodyLarge,
-                    fontStyle = if (bubble.live && bubble.fromUser) FontStyle.Italic else FontStyle.Normal,
+                    color = Color.White,
+                    fontStyle = if (bubble.live) FontStyle.Italic else FontStyle.Normal,
                 )
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Box(
+                Modifier.padding(top = 6.dp).size(26.dp).clip(CircleShape)
+                    .background(Brush.radialGradient(listOf(Brand.Cyan, Brand.Violet))),
+            )
+            Spacer(Modifier.width(10.dp))
+            val shape = RoundedCornerShape(topStart = 6.dp, topEnd = 22.dp, bottomStart = 22.dp, bottomEnd = 22.dp)
+            Column(
+                Modifier
+                    .widthIn(max = 300.dp)
+                    .clip(shape)
+                    .background(x.glass)
+                    .border(1.dp, x.glassBorder, shape)
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+            ) {
+                Text(bubble.text, style = MaterialTheme.typography.bodyLarge)
                 if (bubble.interrupted) {
                     Text("Interrupted", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                 }
@@ -274,40 +341,30 @@ private fun MessageBubble(bubble: Bubble) {
 }
 
 @Composable
-private fun MicButton(phase: VoicePhase, level: Float, onClick: () -> Unit) {
-    val ringScale by animateFloatAsState(
-        targetValue = if (phase == VoicePhase.Listening) 1f + 0.35f * level else 1f,
-        animationSpec = tween(durationMillis = 90),
-        label = "micLevel",
-    )
-    val colors = MaterialTheme.colorScheme
-    val (ring, core, content) = when (phase) {
-        VoicePhase.Listening -> Triple(colors.primary.copy(alpha = 0.25f), colors.primary, colors.onPrimary)
-        VoicePhase.Speaking -> Triple(colors.tertiary.copy(alpha = 0.25f), colors.tertiary, colors.onTertiary)
-        VoicePhase.Processing -> Triple(colors.secondary.copy(alpha = 0.2f), colors.secondary, colors.onSecondary)
-        else -> Triple(Color.Transparent, colors.primaryContainer, colors.onPrimaryContainer)
+private fun MicOrb(phase: VoicePhase, level: Float, size: Dp, onClick: () -> Unit) {
+    val mode = when (phase) {
+        VoicePhase.Listening -> OrbMode.Listening
+        VoicePhase.Processing -> OrbMode.Thinking
+        VoicePhase.Speaking -> OrbMode.Speaking
+        VoicePhase.Error -> OrbMode.Error
+        else -> OrbMode.Idle
     }
     val description = when (phase) {
         VoicePhase.Listening -> "Finish speaking"
         VoicePhase.Processing, VoicePhase.Speaking -> "Interrupt and speak"
         else -> "Start talking"
     }
-    Box(modifier = Modifier.size(132.dp), contentAlignment = Alignment.Center) {
-        Box(modifier = Modifier.size(112.dp).scale(ringScale).clip(CircleShape).background(ring))
-        Box(
-            modifier = Modifier
-                .size(96.dp)
-                .clip(CircleShape)
-                .background(core)
-                .clickable(role = Role.Button, onClick = onClick)
-                .semantics { contentDescription = description },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (phase == VoicePhase.Processing) {
-                CircularProgressIndicator(color = content, modifier = Modifier.size(40.dp))
-            } else {
-                Icon(MicIcon, contentDescription = null, tint = content, modifier = Modifier.size(44.dp))
-            }
+    AssistantOrb(
+        mode = mode,
+        level = level,
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description },
+    ) {
+        if (phase == VoicePhase.Idle || phase == VoicePhase.Interrupted) {
+            Icon(AppIcons.Mic, contentDescription = null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(size * 0.2f))
         }
     }
 }
@@ -321,23 +378,21 @@ private fun ErrorCard(
     onOpenAccount: () -> Unit,
     onOpenAppSettings: () -> Unit,
 ) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(error.message, color = MaterialTheme.colorScheme.onErrorContainer)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                when (error.kind) {
-                    VoiceError.Kind.MicrophonePermission -> if (permanentlyDenied) {
-                        TextButton(onClick = onOpenAppSettings) { Text("Open settings") }
-                    } else {
-                        TextButton(onClick = onRetry) { Text("Allow microphone") }
-                    }
-                    VoiceError.Kind.AuthRequired -> TextButton(onClick = onOpenAccount) { Text("Reconnect") }
-                    VoiceError.Kind.RecognitionUnavailable -> Unit
-                    else -> TextButton(onClick = onRetry) { Text("Try again") }
+    GlassCard(Modifier.fillMaxWidth(), tint = MaterialTheme.colorScheme.error.copy(alpha = 0.14f), contentPadding = 14.dp) {
+        Text(error.message, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            when (error.kind) {
+                VoiceError.Kind.MicrophonePermission -> if (permanentlyDenied) {
+                    TextButton(onClick = onOpenAppSettings) { Text("Open settings") }
+                } else {
+                    TextButton(onClick = onRetry) { Text("Allow microphone") }
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                TextButton(onClick = onDismiss) { Text("Dismiss") }
+                VoiceError.Kind.AuthRequired -> TextButton(onClick = onOpenAccount) { Text("Reconnect") }
+                VoiceError.Kind.RecognitionUnavailable -> Unit
+                else -> TextButton(onClick = onRetry) { Text("Try again") }
             }
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(onClick = onDismiss) { Text("Dismiss") }
         }
     }
 }
@@ -372,15 +427,3 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is ContextWrapper -> baseContext.findActivity()
     else -> null
 }
-
-/** Material "mic" glyph (Apache 2.0), built locally to avoid the large icons artifact. */
-private val MicIcon: ImageVector = ImageVector.Builder(
-    name = "Mic", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f,
-).addPath(
-    pathData = PathParser().parsePathString(
-        "M12,14c1.66,0 2.99,-1.34 2.99,-3L15,5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3z" +
-            "M17.3,11c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11L5,11c0,3.41 2.72,6.23 6,6.72L11,21h2v-3.28" +
-            "c3.28,-0.48 6,-3.3 6,-6.72h-1.7z"
-    ).toNodes(),
-    fill = SolidColor(Color.Black),
-).build()

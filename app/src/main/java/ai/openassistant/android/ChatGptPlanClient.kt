@@ -206,6 +206,86 @@ class ChatGptPlanClient(context: Context) {
     }
 
     /**
+     * Experiment: does this ChatGPT-plan login allow the Responses API's hosted web search tool?
+     * Sends one plan-billed request that offers the tool and asks a question that needs fresh
+     * information, then reports whether a search actually ran, which sources were cited, and the
+     * answer. Tries the current tool name first and the older preview name if that is rejected.
+     */
+    suspend fun verifyWebSearch(): String = withContext(Dispatchers.IO) {
+        val model = listModels().firstOrNull() ?: error("No list-visible models are available for this account.")
+        val attempts = mutableListOf<String>()
+        for (toolType in listOf("web_search", "web_search_preview")) {
+            try {
+                return@withContext webSearchProbe(model.slug, toolType)
+            } catch (e: ChatGptHttpException) {
+                attempts += "$toolType: ${e.message}"
+                if (e.status != 400) break
+            }
+        }
+        "Web search: NOT AVAILABLE on model ${model.slug}\n" + attempts.joinToString("\n")
+    }
+
+    private suspend fun webSearchProbe(model: String, toolType: String): String {
+        val payload = AndroidJson()
+            .put("model", model)
+            .put("input", JSONArray().put(AndroidJson().put("role", "user").put(
+                "content",
+                "Use web search. What is today's date, and what is one top news headline today? " +
+                    "Give the source URL. Answer in under 60 words.",
+            )))
+            .put("tools", JSONArray().put(AndroidJson().put("type", toolType)))
+            .put("store", false)
+            .put("stream", true)
+            .toString()
+            .toRequestBody("application/json".toMediaType())
+        return executeAuthorized { token ->
+            Request.Builder()
+                .url("https://api.openai.com/v1/responses")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "text/event-stream")
+                .post(payload)
+                .build()
+        }.use { response ->
+            if (!response.isSuccessful) throw apiError(response.code, response.body?.string().orEmpty())
+            val source = response.body?.source() ?: error("The Responses API returned an empty stream.")
+            val text = StringBuilder()
+            var searches = 0
+            val sources = linkedSetOf<String>()
+            var completed = false
+            while (!source.exhausted()) {
+                val line = source.readUtf8Line() ?: continue
+                if (!line.startsWith("data:")) continue
+                val data = line.removePrefix("data:").trim()
+                if (data.isEmpty() || data == "[DONE]") continue
+                val event = runCatching { AndroidJson(data) }.getOrNull() ?: continue
+                when (event.optString("type")) {
+                    "response.output_text.delta" -> text.append(event.optString("delta"))
+                    "response.output_item.done" ->
+                        if (event.optJSONObject("item")?.optString("type")?.startsWith("web_search") == true) searches++
+                    "response.output_text.annotation.added" ->
+                        event.optJSONObject("annotation")?.optString("url")?.takeIf { it.isNotBlank() }?.let(sources::add)
+                    "response.completed" -> completed = true
+                    "response.failed", "error" -> error(
+                        event.optJSONObject("error")?.optString("message")
+                            ?: event.optJSONObject("response")?.optJSONObject("error")?.optString("message")
+                            ?: "Responses API error."
+                    )
+                }
+                if (completed) break
+            }
+            if (!completed) error("The Responses API stream ended before response.completed.")
+            val verdict = if (searches > 0) "AVAILABLE" else "NOT USED (the request was accepted but no search ran)"
+            buildString {
+                append("Web search: ").append(verdict).append('\n')
+                append("Model: ").append(model).append(", tool: ").append(toolType)
+                append(", searches: ").append(searches).append(", cited sources: ").append(sources.size).append('\n')
+                sources.take(3).forEach { append("Source: ").append(it).append('\n') }
+                append('\n').append(text.toString().trim().ifBlank { "(no text)" })
+            }
+        }
+    }
+
+    /**
      * Streams a multi-turn Responses API reply as text deltas, using the same ChatGPT plan
      * credentials and request shape as [verifyInference] (`store:false`, `stream:true`).
      *

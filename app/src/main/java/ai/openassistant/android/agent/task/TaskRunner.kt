@@ -5,6 +5,7 @@ import ai.openassistant.android.agent.action.ActionResult
 import ai.openassistant.android.agent.action.ActionStatus
 import ai.openassistant.android.agent.action.AgentAction
 import ai.openassistant.android.agent.action.DevicePort
+import ai.openassistant.android.agent.action.PlannerDecision
 import ai.openassistant.android.agent.action.Verification
 import ai.openassistant.android.agent.memory.MemoryItem
 import ai.openassistant.android.agent.memory.MemoryKind
@@ -30,6 +31,7 @@ import ai.openassistant.android.agent.tools.ToolValidation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -108,7 +110,12 @@ class TaskRunner(
         resumes.update { it + 1 }
     }
 
-    suspend fun run(goal: String): TaskSnapshot {
+    /**
+     * Runs [goal]. With a [script] (a learned routine) its moves are used instead of model calls
+     * while it can follow them; when it loses its way the planner continues from the current screen,
+     * or, with [fallbackToPlanner] false (a routine's test run), the task fails.
+     */
+    suspend fun run(goal: String, script: ScriptedPlan? = null, fallbackToPlanner: Boolean = true): TaskSnapshot {
         val taskId = newId()
         if (!running.tryLock()) {
             return TaskSnapshot(taskId, goal, TaskState.Failed, message = "Another task is already running.")
@@ -119,7 +126,8 @@ class TaskRunner(
             _snapshot.value = TaskSnapshot(taskId, goal, TaskState.Created, startedAtMs = port.now(), message = "Starting")
             config.onStateChange(TaskState.Created, "Starting")
             audit(taskId, "task_started", goal.take(200))
-            return loop(taskId, goal)
+            if (script != null) audit(taskId, "routine_started", script.title.take(200))
+            return loop(taskId, goal, script, fallbackToPlanner)
         } catch (e: CancellationException) {
             withContext(NonCancellable) { finish(taskId, TaskState.Cancelled, "Cancelled by the user.") }
             throw e
@@ -128,56 +136,94 @@ class TaskRunner(
         }
     }
 
-    private suspend fun loop(taskId: String, goal: String): TaskSnapshot {
+    private suspend fun loop(taskId: String, goal: String, initialScript: ScriptedPlan?, fallbackToPlanner: Boolean): TaskSnapshot {
         val steps = mutableListOf<StepRecord>()
         val hints = mutableListOf<String>()
         val untrusted = ArrayDeque<UntrustedContent>()
         var consecutiveFailures = 0
         var recoveries = 0
         var invalidOutputs = 0
+        var script = initialScript
+        val stepBudget = config.maxSteps + (initialScript?.maxActions ?: 0)
 
-        for (step in 1..config.maxSteps) {
+        for (step in 1..stepBudget) {
             move(TaskState.Planning, "Step $step: looking at the screen")
-            val screen = port.readScreen()
-                ?: return finish(taskId, TaskState.Failed, "Screen access is not available. Turn on the Open Assistant accessibility service.")
+            var screen = port.readScreen()
+                ?: return finish(taskId, TaskState.Failed, NO_SCREEN, steps = steps)
             taint.markScreen(screen)
-            val remembered = memory?.relevant(goal, screen.packageName).orEmpty()
-            if (remembered.any { it.untrusted }) taint.mark(ContentSource.UnverifiedMemory)
 
-            val request = PlannerRequest(
-                taskId = taskId,
-                goal = goal,
-                screen = screen,
-                screenText = serializer.serialize(screen),
-                history = steps.takeLast(config.historyForPlanner),
-                hints = hints.toList(),
-                memory = remembered.filterNot { it.untrusted }.map { it.text },
-                skills = tools.describeForPlanner(),
-                step = step,
-                maxSteps = config.maxSteps,
-                untrusted = untrusted.toList(),
-                unverifiedMemory = remembered.filter { it.untrusted }.map { it.text },
-                taintSources = taint.sources,
-            )
-            hints.clear()
-            move(TaskState.Planning, "Step $step: deciding what to do")
-            val outcome = interruptible { planner.decide(request) }
-            if (outcome == null) {
-                handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
-                hints += "The user took control and has handed it back. The screen may have changed."
-                continue
-            }
-            val decision = when (outcome) {
-                is PlannerOutcome.Invalid -> {
-                    invalidOutputs++
-                    audit(taskId, "planner_invalid", outcome.reason.take(200))
-                    if (invalidOutputs > config.maxInvalidOutputs) {
-                        return finish(taskId, TaskState.Failed, "The assistant could not produce a valid action: ${outcome.reason}")
+            // --- A learned routine decides, with no model call, while it can ---
+            var scripted: PlannerDecision? = null
+            val active = script
+            if (active != null) {
+                var next = active.next(screen, port.now())
+                while (next is ScriptMove.Wait) {
+                    delay(next.millis)
+                    screen = port.readScreen() ?: return finish(taskId, TaskState.Failed, NO_SCREEN, steps = steps)
+                    taint.markScreen(screen)
+                    next = active.next(screen, port.now())
+                }
+                when (next) {
+                    is ScriptMove.Act -> scripted = PlannerDecision(next.action, thought = next.note)
+                    is ScriptMove.Done -> {
+                        audit(taskId, "routine_done", active.title.take(200))
+                        return finish(taskId, TaskState.Completed, next.message, steps = steps)
                     }
-                    hints += "Your previous reply was rejected: ${outcome.reason} Reply with exactly one JSON object as specified."
+                    is ScriptMove.Lost -> {
+                        audit(taskId, "routine_lost", next.reason.take(200))
+                        script = null
+                        if (!fallbackToPlanner) return finish(taskId, TaskState.Failed, "${active.title} stopped. ${next.reason}.", steps = steps)
+                        hints += "A learned routine for this task stopped (${next.reason}). Steps it still had to do: " +
+                            "${active.remaining().joinToString("; ")}. Continue from the current screen."
+                    }
+                    is ScriptMove.Wait -> Unit
+                }
+            }
+            val fromScript = scripted != null
+
+            val decision: PlannerDecision
+            if (scripted != null) {
+                move(TaskState.Planning, "Step $step: ${scripted.thought}")
+                decision = scripted
+            } else {
+                val remembered = memory?.relevant(goal, screen.packageName).orEmpty()
+                if (remembered.any { it.untrusted }) taint.mark(ContentSource.UnverifiedMemory)
+
+                val request = PlannerRequest(
+                    taskId = taskId,
+                    goal = goal,
+                    screen = screen,
+                    screenText = serializer.serialize(screen),
+                    history = steps.takeLast(config.historyForPlanner),
+                    hints = hints.toList(),
+                    memory = remembered.filterNot { it.untrusted }.map { it.text },
+                    skills = tools.describeForPlanner(),
+                    step = step,
+                    maxSteps = config.maxSteps,
+                    untrusted = untrusted.toList(),
+                    unverifiedMemory = remembered.filter { it.untrusted }.map { it.text },
+                    taintSources = taint.sources,
+                )
+                hints.clear()
+                move(TaskState.Planning, "Step $step: deciding what to do")
+                val outcome = interruptible { planner.decide(request) }
+                if (outcome == null) {
+                    handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
+                    hints += "The user took control and has handed it back. The screen may have changed."
                     continue
                 }
-                is PlannerOutcome.Decided -> outcome.decision.also { invalidOutputs = 0 }
+                decision = when (outcome) {
+                    is PlannerOutcome.Invalid -> {
+                        invalidOutputs++
+                        audit(taskId, "planner_invalid", outcome.reason.take(200))
+                        if (invalidOutputs > config.maxInvalidOutputs) {
+                            return finish(taskId, TaskState.Failed, "The assistant could not produce a valid action: ${outcome.reason}")
+                        }
+                        hints += "Your previous reply was rejected: ${outcome.reason} Reply with exactly one JSON object as specified."
+                        continue
+                    }
+                    is PlannerOutcome.Decided -> outcome.decision.also { invalidOutputs = 0 }
+                }
             }
             val action = decision.action
             if (decision.ignoredClaims.isNotEmpty()) {
@@ -204,6 +250,7 @@ class TaskRunner(
                     takeover.value = true
                     handOver(taskId, "The assistant needs you: ${action.reason}. Tap Resume when done.")
                     hints += "The user handled \"${action.reason}\" and handed control back. Re-check the screen."
+                    if (fromScript) script?.completed(StepOutcome.UserDidIt)
                     continue
                 }
                 else -> Unit
@@ -235,6 +282,7 @@ class TaskRunner(
                 takeover.value = true
                 handOver(taskId, "This step needs you: ${risk.reason}. Do it yourself, then tap Resume.")
                 hints += "The agent may not do \"${risk.reason}\"; the user was asked to do it and handed control back."
+                if (fromScript) script?.completed(StepOutcome.UserDidIt)
                 continue
             }
 
@@ -253,12 +301,19 @@ class TaskRunner(
                         publishSteps(steps)
                         move(TaskState.Planning, "You declined: $description")
                         hints += "The user declined \"$description\". Do not try it again; find another way or finish with status infeasible."
+                        if (fromScript) {
+                            // A routine cannot route around a step the user refused.
+                            script = null
+                            audit(taskId, "routine_lost", "declined: ${describe(action, screen, forUser = false)}")
+                            if (!fallbackToPlanner) return finish(taskId, TaskState.Failed, "You declined: $description", steps = steps)
+                        }
                         continue
                     }
                     ApprovalDecision.TakeOver -> {
                         takeover.value = true
                         handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
                         hints += "The user took control instead of approving \"$description\" and handed it back. Re-check the screen."
+                        if (fromScript) script?.completed(StepOutcome.UserDidIt)
                         continue
                     }
                 }
@@ -272,6 +327,8 @@ class TaskRunner(
             if (result == null) {
                 handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
                 hints += "The user took control during \"$description\" and handed it back. Check whether it happened."
+                // The routine's next lookup checks whether the step happened.
+                if (fromScript) script?.completed(StepOutcome.UserDidIt)
                 continue
             }
             move(TaskState.Verifying, "Checking the result")
@@ -287,6 +344,15 @@ class TaskRunner(
                 while (untrusted.size > MAX_UNTRUSTED_ITEMS) untrusted.removeFirst()
                 hints += "Tool ${tool.tool.name} ${if (result.ok) "finished" else "failed"}; its output is in TOOL OUTPUT."
             }
+            if (fromScript) {
+                script?.completed(
+                    when (result.status) {
+                        ActionStatus.Succeeded -> StepOutcome.Succeeded
+                        ActionStatus.NoEffect -> StepOutcome.NoEffect
+                        else -> StepOutcome.Failed
+                    },
+                )
+            }
             if (result.ok) {
                 consecutiveFailures = 0
             } else {
@@ -297,7 +363,8 @@ class TaskRunner(
                 return finish(taskId, TaskState.Failed, "Stopped after $consecutiveFailures failed actions in a row. Last problem: ${result.error ?: result.status}", steps = steps)
             }
 
-            val warnings = loopDetector.detect(steps)
+            // A routine may repeat a step on purpose ("Next", "Next"); its own recovery is bounded.
+            val warnings = if (fromScript) emptyList() else loopDetector.detect(steps)
             if (warnings.isNotEmpty() || consecutiveFailures >= config.escalateAfterFailures) {
                 recoveries++
                 move(TaskState.Recovering, warnings.firstOrNull() ?: "Re-planning after failed actions")
@@ -313,7 +380,7 @@ class TaskRunner(
                 }
             }
         }
-        return finish(taskId, TaskState.Failed, "Step limit (${config.maxSteps}) reached without finishing.", steps = steps)
+        return finish(taskId, TaskState.Failed, "Step limit ($stepBudget) reached without finishing.", steps = steps)
     }
 
     private suspend fun runTool(taskId: String, step: Int, action: AgentAction, tool: ToolValidation.Valid, goal: String): ActionResult {
@@ -432,6 +499,7 @@ class TaskRunner(
 
     companion object {
         const val OWN_PACKAGE = "ai.openassistant.android"
+        private const val NO_SCREEN = "Screen access is not available. Turn on the Open Assistant accessibility service."
         private const val MAX_UNTRUSTED_ITEMS = 3
 
         /** Stable description for loop detection: no snapshot ids. */

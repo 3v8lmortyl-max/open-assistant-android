@@ -103,6 +103,9 @@ object RiskClassifier {
         return RiskAssessment(if (longPress) RiskLevel.Medium else RiskLevel.Low, SideEffect.None, if (longPress) "Long press" else "Tap")
     }
 
+    /** The outward effect a control with this label / resource id would have, if any (teach mode marks such steps). */
+    fun sideEffectOf(label: String, resourceId: String?): SideEffect? = outwardEffect(label, resourceId)?.first
+
     private fun outwardEffect(label: String, resourceId: String?): Pair<SideEffect, String>? {
         val text = label.lowercase().trim()
         val idWords = resourceId.orEmpty().substringAfterLast('/').replace(Regex("([a-z])([A-Z])"), "$1 $2")
