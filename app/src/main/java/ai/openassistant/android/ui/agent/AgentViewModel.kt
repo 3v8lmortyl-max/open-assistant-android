@@ -8,6 +8,7 @@ import ai.openassistant.android.agent.llm.ConversationTextModel
 import ai.openassistant.android.agent.llm.PromptPlanner
 import ai.openassistant.android.agent.action.DeviceCommand
 import ai.openassistant.android.agent.memory.JsonFileMemoryStore
+import ai.openassistant.android.agent.android.homePackages
 import ai.openassistant.android.agent.routines.JsonFileRoutineStore
 import ai.openassistant.android.agent.routines.PhraseMatcher
 import ai.openassistant.android.agent.routines.Routine
@@ -250,7 +251,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val rec = TeachRecorder(TaskRunner.OWN_PACKAGE, appLabel = ::appLabel)
+        val home = homePackages(getApplication<Application>().packageManager)
+        val rec = TeachRecorder(TaskRunner.OWN_PACKAGE, appLabel = ::appLabel, isHome = { it in home })
         recorder = rec
         _teach.value = TeachState.Recording(clean, 0)
         AccessibilityBridge.startTeaching(clean) { event ->

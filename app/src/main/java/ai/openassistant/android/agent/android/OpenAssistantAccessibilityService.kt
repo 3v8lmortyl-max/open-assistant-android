@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
@@ -143,13 +144,25 @@ class OpenAssistantAccessibilityService : AccessibilityService() {
         return when (e.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> DemoEvent.ScreenChanged(pkg, now)
             AccessibilityEvent.TYPE_VIEW_CLICKED, AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> {
-                var target = e.source?.let(::targetOf) ?: return null
-                if (target.label.isBlank()) {
-                    // The event itself carries the tapped view's text, even when its node is already gone.
-                    val text = e.text.orEmpty().mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }.joinToString(", ")
-                        .ifEmpty { e.contentDescription?.toString()?.trim().orEmpty() }
-                    if (!e.isPassword && text.isNotEmpty()) target = target.copy(label = text.take(MAX_LABEL))
+                // The event itself carries the tapped view's text, even when its node is already gone.
+                val text = if (e.isPassword) "" else e.text.orEmpty()
+                    .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }.joinToString(", ")
+                    .ifEmpty { e.contentDescription?.toString()?.trim().orEmpty() }
+                val source = e.source
+                var target = if (source != null) {
+                    targetOf(source) ?: return null
+                } else {
+                    // The tap opened a new page and the tapped view is already gone. Keep the tap, from
+                    // the event's own text, instead of losing a step of the task.
+                    if (text.isEmpty()) {
+                        Log.w(TAG, "teach: click without node or text dropped")
+                        return null
+                    }
+                    Log.w(TAG, "teach: click without node; recorded from event text")
+                    val id = normalizer.identify(RawNode(className = e.className?.toString(), text = text, bounds = Bounds(0, 0, 0, 0), clickable = true))
+                    Target(role = id.role, label = id.label.take(MAX_LABEL), resourceId = null, x = 500, y = 500)
                 }
+                if (target.label.isBlank() && text.isNotEmpty()) target = target.copy(label = text.take(MAX_LABEL))
                 DemoEvent.Tapped(target, pkg, now, long = e.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED)
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -372,5 +385,6 @@ class OpenAssistantAccessibilityService : AccessibilityService() {
         const val LABEL_DEPTH = 6
         const val LABEL_NODES = 60
         const val MAX_LABEL = 120
+        const val TAG = "OpenAssistantA11y"
     }
 }

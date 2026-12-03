@@ -83,7 +83,8 @@ class TeachModeTest {
 
     @Test fun aDemonstrationIsRecordedFromRealTouchesAndReplaysWithoutTheModel() = runBlocking {
         // --- The user teaches "open wifi settings" ---
-        val recorder = TeachRecorder(TaskRunner.OWN_PACKAGE, appLabel = ::appLabel)
+        val homeApps = homePackages(context.packageManager)
+        val recorder = TeachRecorder(TaskRunner.OWN_PACKAGE, appLabel = ::appLabel, isHome = { it in homeApps })
         AccessibilityBridge.startTeaching("open wifi settings") { recorder.onEvent(it) }
         val home = port.screenWhere { it.packageName != null && it.packageName != TaskRunner.OWN_PACKAGE }
         // Open the app drawer (a swipe, which is not recorded) and tap the Settings icon.

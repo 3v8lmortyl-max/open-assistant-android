@@ -321,6 +321,13 @@ class AccessibilityDevicePort(
 
 /** Full screen size in pixels, the space accessibility bounds are in. */
 @Suppress("DEPRECATION")
+/** Packages of the installed home screen (launcher) apps. */
+fun homePackages(pm: PackageManager): Set<String> = runCatching {
+    pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
+        .mapNotNull { it.activityInfo?.packageName }
+        .toSet()
+}.getOrDefault(emptySet())
+
 internal fun screenSizeOf(svc: AccessibilityService): Pair<Int, Int> {
     val wm = svc.getSystemService(android.view.WindowManager::class.java)
     return if (Build.VERSION.SDK_INT >= 30 && wm != null) {

@@ -29,6 +29,8 @@ class TeachRecorder(
     private val ownPackage: String?,
     /** User-visible name of an installed app, or null. */
     private val appLabel: (String) -> String?,
+    /** True for the home screen (launcher) app. */
+    private val isHome: (String) -> Boolean = { false },
     private val maxSteps: Int = MAX_STEPS,
 ) {
     private val steps = mutableListOf<RoutineStep>()
@@ -53,11 +55,20 @@ class TeachRecorder(
                     } else {
                         flushTap()
                     }
+                } else if (tap == null && pkg != null && pkg != lastPackage && lastPackage?.let(isHome) == true && !isHome(pkg)) {
+                    // The user left the home screen for an app, but the launcher did not report the
+                    // icon tap (Launcher3 sometimes does not). However they opened it, the step is "open <app>".
+                    appLabel(pkg)?.let { add(RoutineStep.OpenApp(pkg, it)) }
                 }
                 if (pkg != null) lastPackage = pkg
             }
             is DemoEvent.Tapped -> {
                 if (e.target == lastTapTarget && e.atMs - lastTapAt < DOUBLE_TAP_MS) return
+                // The launcher's icon tap arriving after the app already opened: that step is recorded.
+                val opened = steps.lastOrNull() as? RoutineStep.OpenApp
+                if (opened != null && e.packageName?.let(isHome) == true && lastPackage == opened.appPackage &&
+                    e.target.title.equals(opened.appLabel, ignoreCase = true)
+                ) return
                 lastTapAt = e.atMs
                 lastTapTarget = e.target
                 flushTap()

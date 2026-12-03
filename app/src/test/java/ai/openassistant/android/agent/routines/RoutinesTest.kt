@@ -121,6 +121,36 @@ class RoutinesTest {
         assertEquals(Chat.PKG, rec.endPackage)
     }
 
+    /** The CI case: Launcher3 sent no click for the Settings icon, only the window changes. */
+    @Test
+    fun leavingTheHomeScreenWithoutAReportedTapStillRecordsOpenApp() {
+        val r = TeachRecorder(TaskRunner.OWN_PACKAGE, { if (it == Chat.PKG) "Chat" else null }, isHome = { it == Chat.LAUNCHER })
+        r.onEvent(DemoEvent.ScreenChanged(Chat.LAUNCHER, 0))
+        r.onEvent(DemoEvent.ScreenChanged(Chat.PKG, 400))
+        r.onEvent(DemoEvent.ScreenChanged(Chat.PKG, 500))
+        r.onEvent(DemoEvent.Tapped(target("button", "Send", "send"), Chat.PKG, 1_000))
+        assertEquals(2, r.stepCount)
+        assertEquals(listOf("Open Chat", "Tap \"Send\""), r.finish().steps.map { it.describe() })
+    }
+
+    @Test
+    fun anIconTapReportedAfterTheAppOpenedIsNotRecordedTwice() {
+        val r = TeachRecorder(TaskRunner.OWN_PACKAGE, { if (it == Chat.PKG) "Chat" else null }, isHome = { it == Chat.LAUNCHER })
+        r.onEvent(DemoEvent.ScreenChanged(Chat.LAUNCHER, 0))
+        r.onEvent(DemoEvent.ScreenChanged(Chat.PKG, 400))
+        r.onEvent(DemoEvent.Tapped(target("button", "Chat", null), Chat.LAUNCHER, 300))
+        assertEquals(listOf("Open Chat"), r.finish().steps.map { it.describe() })
+    }
+
+    @Test
+    fun switchingBetweenAppsOutsideTheHomeScreenAddsNoStep() {
+        val r = TeachRecorder(null, { it.removePrefix("com.").replaceFirstChar(Char::uppercase) }, isHome = { it == Chat.LAUNCHER })
+        r.onEvent(DemoEvent.ScreenChanged(Chat.PKG, 0))
+        r.onEvent(DemoEvent.ScreenChanged("com.browser", 100)) // e.g. the app opened a link by itself
+        r.onEvent(DemoEvent.ScreenChanged(Chat.PKG, 200)) // and Back returned
+        assertEquals(0, r.stepCount)
+    }
+
     @Test
     fun aRoutineThatDoesNotOpenAnAppFirstStartsFromHome() {
         val r = TeachRecorder(null, { null })
