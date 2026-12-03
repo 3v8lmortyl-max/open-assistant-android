@@ -58,6 +58,15 @@ class TeachModeTest {
     private fun ScreenState.clickable(title: String) =
         elements.firstOrNull { it.clickable && !it.covered && plain(it.label.substringBefore(", ")).equals(title, ignoreCase = true) }
 
+    /**
+     * The Wi-Fi page: "Use Wi-Fi" on Android 11; from Android 12 the "Internet" page lists networks
+     * with "Saved networks" and "Network preferences" (or "Add network").
+     */
+    private fun onWifiPage(s: ScreenState) = s.elements.any { e ->
+        val l = plain(e.label)
+        WIFI_PAGE_MARKERS.any { l.contains(it, ignoreCase = true) }
+    }
+
     /** A finger tap at the control's centre, through the input system like a real touch. */
     private suspend fun userTaps(title: String, pkg: String? = null) {
         val s = port.screenWhere { s -> (pkg == null || s.packageName == pkg) && s.clickable(title) != null }
@@ -84,14 +93,14 @@ class TeachModeTest {
         userTaps("Settings")
         port.screenWhere { it.packageName == SETTINGS }
         userTaps("Network & internet", SETTINGS)
-        userTaps("Wi-Fi", SETTINGS)
-        port.screenWhere { s -> s.packageName == SETTINGS && s.elements.any { plain(it.label).contains("Use Wi-Fi", ignoreCase = true) } }
+        userTaps(WIFI_ENTRY, SETTINGS)
+        port.screenWhere { s -> s.packageName == SETTINGS && onWifiPage(s) }
         Thread.sleep(1_000) // let the last events arrive
         val recording = recorder.finish()
         AccessibilityBridge.stopTeaching()
 
         assertEquals(
-            listOf("Open Settings", "Tap \"Network & internet\"", "Tap \"Wi-Fi\""),
+            listOf("Open Settings", "Tap \"Network & internet\"", "Tap \"$WIFI_ENTRY\""),
             recording.steps.map { plain(it.describe()) },
         )
         assertTrue(recording.steps.first() == RoutineStep.OpenApp(SETTINGS, "Settings"))
@@ -133,8 +142,8 @@ class TeachModeTest {
             }
             userTaps("Settings")
             userTaps("Network & internet", SETTINGS)
-            userTaps("Wi-Fi", SETTINGS)
-            port.screenWhere { s -> s.packageName == SETTINGS && s.elements.any { plain(it.label).contains("Use Wi-Fi", ignoreCase = true) } }
+            userTaps(WIFI_ENTRY, SETTINGS)
+            port.screenWhere { s -> s.packageName == SETTINGS && onWifiPage(s) }
             Thread.sleep(1_000)
             shell("screencap -p /sdcard/teach-banner.png")
             A11yTestSupport.waitUntil(5_000, "3 steps on the banner") { AccessibilityBridge.teaching.value?.steps == 3 }
@@ -181,10 +190,14 @@ class TeachModeTest {
         val result = withTimeout(180_000) { runner.run("open wifi settings", script, fallbackToPlanner = false) }
         assertEquals(result.message + " / " + result.steps.map { it.signature }, TaskState.Completed, result.state)
         assertTrue(script.finishedAlone)
-        port.screenWhere { s -> s.packageName == SETTINGS && s.elements.any { plain(it.label).contains("Use Wi-Fi", ignoreCase = true) } }
+        port.screenWhere { s -> s.packageName == SETTINGS && onWifiPage(s) }
     }
 
     private companion object {
         const val SETTINGS = "com.android.settings"
+        /** Android 12 (API 31) renamed the "Wi-Fi" entry under Network & internet to "Internet". */
+        val WIFI_ENTRY = if (android.os.Build.VERSION.SDK_INT >= 31) "Internet" else "Wi-Fi"
+        val WIFI_PAGE_MARKERS =
+            if (android.os.Build.VERSION.SDK_INT >= 31) listOf("Saved networks", "Network preferences", "Add network") else listOf("Use Wi-Fi")
     }
 }
