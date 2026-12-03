@@ -3,6 +3,7 @@ package ai.openassistant.android.agent.android
 import ai.openassistant.android.agent.action.ActionExecutor
 import ai.openassistant.android.agent.android.A11yTestSupport.screenWhere
 import ai.openassistant.android.agent.android.A11yTestSupport.shell
+import ai.openassistant.android.agent.routines.DemoEvent
 import ai.openassistant.android.agent.routines.RoutineBuilder
 import ai.openassistant.android.agent.routines.RoutineScript
 import ai.openassistant.android.agent.routines.RoutineStep
@@ -67,6 +68,12 @@ class TeachModeTest {
         WIFI_PAGE_MARKERS.any { l.contains(it, ignoreCase = true) }
     }
 
+    private fun describe(e: DemoEvent) = when (e) {
+        is DemoEvent.Tapped -> "tap${if (e.long) "(long)" else ""} '${plain(e.target.label)}' in ${e.packageName}"
+        is DemoEvent.Typed -> "type in '${plain(e.target.label)}'${if (e.secret) " (secret)" else ""} in ${e.packageName}"
+        is DemoEvent.ScreenChanged -> "screen ${e.packageName}"
+    }
+
     /** A finger tap at the control's centre, through the input system like a real touch. */
     private suspend fun userTaps(title: String, pkg: String? = null) {
         val s = port.screenWhere { s -> (pkg == null || s.packageName == pkg) && s.clickable(title) != null }
@@ -125,11 +132,21 @@ class TeachModeTest {
         val main = InstrumentationRegistry.getInstrumentation()
         lateinit var vm: ai.openassistant.android.ui.agent.AgentViewModel
         main.runOnMainSync { vm = ai.openassistant.android.ui.agent.AgentViewModel(context.applicationContext as android.app.Application) }
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val state = {
+            "banner=${AccessibilityBridge.teaching.value}, teach=${vm.teach.value}, " +
+                "task=${vm.task.value?.let { "${it.state} \"${it.message}\"" }}, " +
+                "service=${AccessibilityBridge.service.value != null}, events=" + synchronized(events) { events.toList() }
+        }
         try {
             main.runOnMainSync { vm.routines.value.filter { it.name == "open wifi settings" }.forEach(vm::deleteRoutine) }
             main.runOnMainSync { vm.submit("Jarvis, turn on teach mode for open wifi settings") }
-            A11yTestSupport.waitUntil(10_000, "recording") { vm.teach.value is ai.openassistant.android.ui.agent.TeachState.Recording }
+            A11yTestSupport.waitUntil(10_000, "recording", state) { vm.teach.value is ai.openassistant.android.ui.agent.TeachState.Recording }
             assertEquals("open wifi settings", AccessibilityBridge.teaching.value?.name)
+            // Diagnostics only: log every event the recorder receives, then pass it on unchanged.
+            // Re-registering resets the banner to 0 steps, which is all it can show before any tap.
+            val inner = AccessibilityBridge.demoListener!!
+            AccessibilityBridge.startTeaching("open wifi settings") { e -> events += describe(e); inner(e) }
 
             // The user demonstrates (the app went to the home screen by itself).
             val home = port.screenWhere { it.packageName != null && it.packageName != TaskRunner.OWN_PACKAGE }
@@ -146,11 +163,11 @@ class TeachModeTest {
             port.screenWhere { s -> s.packageName == SETTINGS && onWifiPage(s) }
             Thread.sleep(1_000)
             shell("screencap -p /sdcard/teach-banner.png")
-            A11yTestSupport.waitUntil(5_000, "3 steps on the banner") { AccessibilityBridge.teaching.value?.steps == 3 }
+            A11yTestSupport.waitUntil(5_000, "3 steps on the banner", state) { AccessibilityBridge.teaching.value?.steps == 3 }
 
             // Done on the red banner: it tries the task once, then saves it.
             main.runOnMainSync { AccessibilityBridge.onTeachDone!!.invoke() }
-            A11yTestSupport.waitUntil(180_000, "test run finished") { vm.teach.value is ai.openassistant.android.ui.agent.TeachState.Finished }
+            A11yTestSupport.waitUntil(180_000, "test run finished", state) { vm.teach.value is ai.openassistant.android.ui.agent.TeachState.Finished }
             val finished = vm.teach.value as ai.openassistant.android.ui.agent.TeachState.Finished
             assertTrue(finished.message, finished.message.startsWith("It worked"))
             val saved = vm.routines.value.single { it.name == "open wifi settings" }
@@ -161,12 +178,12 @@ class TeachModeTest {
             val before = vm.task.value?.taskId
             main.runOnMainSync { vm.dismissTeach(); vm.submit("Jarvis, open wifi settings please") }
             // Wait for this run's own result, not the snapshot of the test run before it.
-            A11yTestSupport.waitUntil(180_000, "task finished") {
+            A11yTestSupport.waitUntil(180_000, "task finished", state) {
                 vm.task.value.let { t -> t != null && t.taskId != before && t.state.isTerminal } && !AccessibilityBridge.agentActive.value
             }
             assertEquals("open wifi settings please", vm.task.value?.goal?.substringAfter("Jarvis, ")?.lowercase())
             assertEquals(vm.task.value?.message, TaskState.Completed, vm.task.value?.state)
-            A11yTestSupport.waitUntil(5_000, "stats saved") { vm.routines.value.single { it.name == "open wifi settings" }.runs == 2 }
+            A11yTestSupport.waitUntil(5_000, "stats saved", state) { vm.routines.value.single { it.name == "open wifi settings" }.runs == 2 }
             assertEquals(2, vm.routines.value.single { it.name == "open wifi settings" }.successes)
         } finally {
             main.runOnMainSync {

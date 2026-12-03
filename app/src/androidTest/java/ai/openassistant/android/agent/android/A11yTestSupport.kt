@@ -52,13 +52,15 @@ object A11yTestSupport {
         waitUntil(timeoutMs, "accessibility service disconnected") { AccessibilityBridge.service.value == null }
     }
 
-    fun waitUntil(timeoutMs: Long, what: String, condition: () -> Boolean) {
+    /** [details] describes the state at the timeout, so a failure says what was seen instead. */
+    fun waitUntil(timeoutMs: Long, what: String, details: (() -> String)? = null, condition: () -> Boolean) {
         val end = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < end) {
             if (condition()) return
             Thread.sleep(100)
         }
-        throw AssertionError("Timed out waiting for $what")
+        val seen = details?.let { d -> runCatching { d() }.getOrElse { "details unavailable: $it" } }
+        throw AssertionError("Timed out waiting for $what" + (seen?.let { "; $it" } ?: ""))
     }
 
     /** Reads until [condition] holds (the UI and the accessibility tree settle asynchronously). */
