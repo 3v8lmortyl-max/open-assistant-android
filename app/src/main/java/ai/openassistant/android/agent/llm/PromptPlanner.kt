@@ -44,7 +44,7 @@ class PromptPlanner(
     override suspend fun decide(request: PlannerRequest): PlannerOutcome {
         val raw = model.complete(listOf(ChatMessage(ChatMessage.Role.User, buildPrompt(request, visualHint(request)))))
         return when (val parsed = ActionParser.parse(raw, request.screen.snapshotId)) {
-            is ParseResult.Ok -> PlannerOutcome.Decided(parsed.decision)
+            is ParseResult.Ok -> PlannerOutcome.Decided(parsed.decision, parsed.followUps)
             is ParseResult.Invalid -> PlannerOutcome.Invalid(parsed.reason)
         }
     }
@@ -147,6 +147,11 @@ class PromptPlanner(
             {"action_type":"answer","text":"..."}           (finish and tell the user the result)
             {"action_type":"status","goal_status":"complete","message":"..."} or "infeasible"
             {"action_type":"request_takeover","reason":"..."}  (logins, captchas, passwords, anything you must not do)
+            To save time, after a click, input_text or scroll you may add up to 2 more of those actions on
+            elements of this same screen: "then": [{"action_type":"input_text","element":"e5","text":"..."}, {"action_type":"click","element":"e6"}].
+            Use "then" only when you are sure the elements stay on screen (e.g. fill a field, then tap a button
+            next to it); each runs only if its element is still there. Never put an action after one that opens
+            another screen.
             Rules: only use refs from CURRENT SCREEN; never type passwords or one-time codes; sending,
             paying, posting or deleting will be shown to the user for confirmation; if a tool fits the task, use it.
         """.trimIndent()

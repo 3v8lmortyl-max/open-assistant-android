@@ -27,16 +27,19 @@ import ai.openassistant.android.agent.safety.RiskClassifier
 import ai.openassistant.android.agent.skills.BuiltInSkills
 import ai.openassistant.android.agent.skills.SkillRunner
 import ai.openassistant.android.agent.skills.SkillTool
+import ai.openassistant.android.agent.task.TaskConfig
 import ai.openassistant.android.agent.task.TaskRunner
 import ai.openassistant.android.agent.task.TaskSnapshot
 import ai.openassistant.android.agent.task.TaskState
 import ai.openassistant.android.agent.tools.ToolRegistry
+import ai.openassistant.android.voice.brain.PhoneAgent
 import ai.openassistant.android.voice.model.ChatGptConversationModel
 import ai.openassistant.android.voice.stt.AndroidSpeechInput
 import ai.openassistant.android.voice.stt.SpeechInputError
 import ai.openassistant.android.voice.stt.SpeechInputEvent
 import ai.openassistant.android.voice.tts.AndroidSpeechOutput
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -64,7 +67,7 @@ sealed interface TeachState {
 }
 
 /** Wires the agent to the real device, the ChatGPT plan model and local storage. */
-class AgentViewModel(application: Application) : AndroidViewModel(application) {
+class AgentViewModel(application: Application) : AndroidViewModel(application), PhoneAgent {
     private val dir = File(application.filesDir, "agent")
     private val port = AccessibilityDevicePort()
     private val executor = ActionExecutor(port, allowSecondChannel = { !RiskClassifier.isOutwardOrToggle(it) })
@@ -77,9 +80,20 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Same ChatGPT plan client and model path as the voice assistant; the planner prompt is sent
-    // as the user message, so no provider-specific system prompt is needed.
-    private val planner = PromptPlanner(ConversationTextModel(ChatGptConversationModel(ChatGptPlanClient(application), instructions = null)))
-    private val runner = TaskRunner(planner, port, executor, approvals, audit, tools, memory)
+    // as the user message, so no provider-specific system prompt is needed. Phone actions are
+    // latency-bound: low reasoning effort and a smaller model when the account lists one.
+    private val planner = PromptPlanner(
+        ConversationTextModel(
+            ChatGptConversationModel(ChatGptPlanClient(application), instructions = null, reasoningEffort = "low", preferFastModel = true),
+        ),
+    )
+    private val runner = TaskRunner(
+        planner, port, executor, approvals, audit, tools, memory,
+        config = TaskConfig(
+            onPlannerCall = { ms, actions -> Log.i(TIMING_TAG, "agent planner ${ms}ms actions=$actions") },
+            onActionDone = { ms, status -> Log.i(TIMING_TAG, "agent action ${ms}ms $status") },
+        ),
+    )
 
     // Teach mode: tasks the user shows once and that replay without a model call.
     private val routineStore = JsonFileRoutineStore(File(dir, "routines.json"))
@@ -195,6 +209,35 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // --- One brain: sentences the voice assistant hands over ---
+
+    override fun claims(text: String): Boolean =
+        _teach.value == TeachState.AskingName ||
+            VoiceCommands.parse(text, teaching = _teach.value is TeachState.Recording) !is VoiceCommand.Task ||
+            PhraseMatcher.match(text, _routines.value) != null
+
+    /**
+     * Starts what the voice assistant heard and returns what it should say now. The assistant does
+     * the talking and listening for this turn; the agent only speaks a task's outcome later.
+     */
+    override fun start(text: String): String {
+        if (_teach.value == TeachState.AskingName) return startTeaching(text, announce = false)
+        return when (val c = VoiceCommands.parse(text, teaching = _teach.value is TeachState.Recording)) {
+            is VoiceCommand.StartTeaching -> startTeaching(c.name, announce = false)
+            VoiceCommand.FinishTeaching -> finishTeaching(announce = false)
+            VoiceCommand.CancelTeaching -> cancelTeaching(announce = false)
+            is VoiceCommand.Task -> when {
+                AccessibilityBridge.service.value == null ->
+                    "I need screen access to do that. On the Agent tab, turn on screen access for Open Assistant."
+                busy() -> "I'm still working on the last task."
+                else -> {
+                    run(c.text, byVoice = true)
+                    "On it."
+                }
+            }
+        }
+    }
+
     /** Runs [goal]: as a learned task when one matches (no model call), otherwise with the planner. */
     fun run(goal: String, byVoice: Boolean = false) {
         val trimmed = goal.trim()
@@ -230,26 +273,34 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Teach mode ---
 
-    /** Starts recording what the user does. Without a [name], asks for one first. */
-    fun startTeaching(name: String?) {
-        if (job?.isActive == true || _teach.value is TeachState.Recording || _teach.value is TeachState.Testing) return
+    /**
+     * Starts recording what the user does. Without a [name], asks for one first. With [announce]
+     * the agent says and asks things itself; without it the caller says the returned text and
+     * sends the next sentence (the name) back here.
+     */
+    fun startTeaching(name: String?, announce: Boolean = true): String {
+        if (job?.isActive == true || _teach.value is TeachState.Recording || _teach.value is TeachState.Testing) {
+            return "I'm busy with something else right now."
+        }
         if (AccessibilityBridge.service.value == null) {
-            _voiceError.value = "Turn on screen access first, so I can see what you do."
-            return
+            val message = "Turn on screen access first, so I can see what you do."
+            _voiceError.value = message
+            return message
         }
         val clean = name?.let(VoiceCommands::cleanName)?.takeIf { it.isNotBlank() }
         if (clean == null) {
             _teach.value = TeachState.AskingName
+            if (!announce) return ASK_NAME
             viewModelScope.launch {
                 if (speechOutput.awaitReady()) {
                     runCatching {
-                        speechOutput.enqueue("What should I call it?")
+                        speechOutput.enqueue(ASK_NAME)
                         speechOutput.awaitDrained()
                     }
                 }
                 listen()
             }
-            return
+            return ASK_NAME
         }
         val home = homePackages(getApplication<Application>().packageManager)
         val rec = TeachRecorder(TaskRunner.OWN_PACKAGE, appLabel = ::appLabel, isHome = { it in home })
@@ -261,31 +312,32 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
             AccessibilityBridge.updateTeaching(n)
             if (recorder === rec) _teach.value = TeachState.Recording(clean, n)
         }
-        speak("Okay. Show me how to $clean. Tap Done on the red banner when you've finished.")
+        val reply = "Okay. Show me how to $clean. Tap Done on the red banner when you've finished."
+        if (announce) speak(reply)
         // Start from the home screen, which is where the routine will start too.
         viewModelScope.launch { port.perform(DeviceCommand.Home) }
+        return reply
     }
 
-    /** Ends the demonstration, tries the routine once and saves it if it works. */
-    fun finishTeaching() {
-        val rec = recorder ?: return
-        val name = (_teach.value as? TeachState.Recording)?.name ?: return
+    /** Ends the demonstration, tries the routine once and saves it if it works. Returns what to say now. */
+    fun finishTeaching(announce: Boolean = true): String {
+        val rec = recorder ?: return "I wasn't learning anything."
+        val name = (_teach.value as? TeachState.Recording)?.name ?: return "I wasn't learning anything."
         recorder = null
         AccessibilityBridge.stopTeaching()
         val recording = rec.finish()
         if (recording.steps.none { it != RoutineStep.Home }) {
-            finishWith("I didn't see any steps. Start teach mode again and do the task while the red banner is showing.")
-            return
+            return finishWith("I didn't see any steps. Start teach mode again and do the task while the red banner is showing.", announce = announce)
         }
         val routine = RoutineBuilder.build(UUID.randomUUID().toString().take(8), name, recording, System.currentTimeMillis(), RiskClassifier::sideEffectOf)
         if (routine.hasRiskySteps) {
             // Testing it would send, pay or delete for real. It is saved, and asks before that step every run.
             saveRoutine(routine)
-            finishWith("Saved \"${routine.displayName()}\". It sends or changes something, so I didn't test it. I'll ask you before that step every time.")
-            return
+            return finishWith("Saved \"${routine.displayName()}\". It sends or changes something, so I didn't test it. I'll ask you before that step every time.", announce = announce)
         }
         _teach.value = TeachState.Testing(name)
-        speak("Got it, ${recording.steps.size} steps. Let me try it.")
+        val reply = "Got it, ${recording.steps.size} steps. Let me try it."
+        if (announce) speak(reply)
         job = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
             delay(TEST_DELAY_MS)
             AccessibilityBridge.setAgentActive(true)
@@ -304,15 +356,18 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
                 if (_teach.value is TeachState.Testing) _teach.value = TeachState.Finished("Stopped.", unsaved = routine)
             }
         }
+        return reply
     }
 
-    fun cancelTeaching() {
+    fun cancelTeaching(announce: Boolean = true): String {
         val wasRecording = recorder != null || _teach.value == TeachState.AskingName
         recorder = null
         AccessibilityBridge.stopTeaching()
         if (_teach.value is TeachState.Testing) job?.cancel()
         _teach.value = TeachState.Idle
-        if (wasRecording) speak("Okay, I won't save it.")
+        val reply = if (wasRecording) "Okay, I won't save it." else "Okay."
+        if (wasRecording && announce) speak(reply)
+        return reply
     }
 
     fun saveUnsaved() {
@@ -332,9 +387,10 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun finishWith(message: String, unsaved: Routine? = null) {
+    private fun finishWith(message: String, unsaved: Routine? = null, announce: Boolean = true): String {
         _teach.value = TeachState.Finished(message, unsaved)
-        speak(message)
+        if (announce) speak(message)
+        return message
     }
 
     private fun saveRoutine(routine: Routine) {
@@ -391,6 +447,8 @@ class AgentViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private companion object {
+        const val TIMING_TAG = "OA.Timing"
+        const val ASK_NAME = "What should I call it?"
         const val MAX_SPOKEN_CHARS = 400
         /** Lets "let me try it" start before the screen starts moving. */
         const val TEST_DELAY_MS = 1_500L

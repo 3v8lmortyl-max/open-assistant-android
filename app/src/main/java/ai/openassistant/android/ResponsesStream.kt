@@ -26,7 +26,8 @@ internal sealed interface ResponsesStreamEvent {
  * kept free of networking so it can be unit tested.
  */
 internal object ResponsesStream {
-    fun buildPayload(model: String, input: List<ResponseInputMessage>, instructions: String?): String {
+    /** [reasoningEffort] ("low", …) is sent as `reasoning.effort`; null leaves it to the server default. */
+    fun buildPayload(model: String, input: List<ResponseInputMessage>, instructions: String?, reasoningEffort: String? = null): String {
         require(input.isNotEmpty()) { "input must not be empty" }
         val messages = JSONArray()
         for (message in input) {
@@ -39,6 +40,7 @@ internal object ResponsesStream {
             .put("store", false)
             .put("stream", true)
         if (!instructions.isNullOrBlank()) payload.put("instructions", instructions)
+        if (!reasoningEffort.isNullOrBlank()) payload.put("reasoning", JSONObject().put("effort", reasoningEffort))
         return payload.toString()
     }
 

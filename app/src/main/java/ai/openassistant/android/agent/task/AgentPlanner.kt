@@ -29,7 +29,8 @@ data class PlannerRequest(
 )
 
 sealed interface PlannerOutcome {
-    data class Decided(val decision: PlannerDecision) : PlannerOutcome
+    /** [followUps]: more actions planned on the same screen, run only while their targets are still there. */
+    data class Decided(val decision: PlannerDecision, val followUps: List<PlannerDecision> = emptyList()) : PlannerOutcome
 
     /** The model's output was not a valid action; [reason] is fed back on the next attempt. */
     data class Invalid(val reason: String) : PlannerOutcome

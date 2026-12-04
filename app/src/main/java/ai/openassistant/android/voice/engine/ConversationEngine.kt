@@ -54,7 +54,15 @@ data class EngineConfig(
     val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     /** Observer for every accepted phase change (logging, tests). */
     val onTransition: (from: VoicePhase, to: VoicePhase) -> Unit = { _, _ -> },
+    /** Latency of each finished (not cancelled) turn, measured from the user's final transcript. */
+    val onTurnMetrics: (TurnMetrics) -> Unit = {},
 )
+
+/**
+ * Milliseconds from the user's final transcript to the first reply text, to the first sentence
+ * handed to text-to-speech (synthesis time is not included) and to the end of the reply.
+ */
+data class TurnMetrics(val firstTextMs: Long?, val firstSpeechMs: Long?, val totalMs: Long, val succeeded: Boolean)
 
 /**
  * Coordinates speech input → transcription → model streaming → text-to-speech, including
@@ -542,18 +550,28 @@ class ConversationEngine(
         val chunker = SentenceChunker()
         val text = StringBuilder()
         var speechAvailable: Boolean? = null
+        val startedAt = config.clock()
+        var firstTextAt: Long? = null
+        var firstSpeechAt: Long? = null
+        fun metrics(ok: Boolean) = TurnMetrics(
+            firstTextAt?.minus(startedAt), firstSpeechAt?.minus(startedAt), config.clock() - startedAt, ok,
+        )
 
         suspend fun speak(chunks: List<String>) {
             if (chunks.isEmpty()) return
             if (speechAvailable == null) speechAvailable = speechOutput.awaitReady()
             if (speechAvailable != true) return
             for (chunk in chunks) {
-                if (turnGate.speak(chunk)) commands.send(Command.SpeakingStarted(turnId))
+                if (turnGate.speak(chunk)) {
+                    if (firstSpeechAt == null) firstSpeechAt = config.clock()
+                    commands.send(Command.SpeakingStarted(turnId))
+                }
             }
         }
 
         try {
             model.streamReply(messages).collect { delta ->
+                if (firstTextAt == null) firstTextAt = config.clock()
                 text.append(delta)
                 commands.send(Command.ResponseDelta(turnId, text.toString()))
                 speak(chunker.append(delta))
@@ -569,6 +587,7 @@ class ConversationEngine(
             } else {
                 TurnOutcome.Completed(text.toString())
             }
+            config.onTurnMetrics(metrics(ok = true))
             commands.send(Command.TurnFinished(turnId, outcome))
         } catch (e: CancellationException) {
             // If this job was cancelled, the canceller owns cleanup. A CancellationException
@@ -578,6 +597,7 @@ class ConversationEngine(
             commands.send(Command.TurnFinished(turnId, TurnOutcome.Failed(e, text.toString())))
         } catch (e: Exception) {
             speechOutput.stop()
+            config.onTurnMetrics(metrics(ok = false))
             commands.send(Command.TurnFinished(turnId, TurnOutcome.Failed(e, text.toString())))
         }
     }

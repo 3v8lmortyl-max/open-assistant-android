@@ -103,6 +103,7 @@ fun VoiceAssistantScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val servedModel by viewModel.servedModel.collectAsStateWithLifecycle()
+    val lastTiming by viewModel.lastTiming.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var permanentlyDenied by rememberSaveable { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -130,6 +131,7 @@ fun VoiceAssistantScreen(
     VoiceAssistantContent(
         state = state,
         servedModel = servedModel,
+        lastTiming = lastTiming,
         permanentlyDenied = permanentlyDenied,
         onMic = requestMic,
         onStop = viewModel::stop,
@@ -161,6 +163,8 @@ internal fun VoiceAssistantContent(
     onOpenAccount: () -> Unit,
     onOpenAgent: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    /** How fast the last reply started ("instant", "1.2 s to first word"). */
+    lastTiming: String? = null,
 ) {
     val empty = state.turns.isEmpty() && state.partialTranscript.isBlank() && state.pendingUserText.isNullOrBlank() && state.responseText.isBlank()
     AuroraBackground {
@@ -174,9 +178,11 @@ internal fun VoiceAssistantContent(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Open Assistant", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "ChatGPT plan" + (servedModel?.let { " · $it" } ?: ""),
+                        listOfNotNull("ChatGPT plan", servedModel, lastTiming).joinToString(" · "),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                 }
                 if (state.turns.isNotEmpty() && !state.phase.isActive) {

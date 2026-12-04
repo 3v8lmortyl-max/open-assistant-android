@@ -1,10 +1,14 @@
 package ai.openassistant.android
 
+import ai.openassistant.android.agent.task.TaskState
 import ai.openassistant.android.ui.agent.AgentScreen
+import ai.openassistant.android.ui.agent.AgentViewModel
+import ai.openassistant.android.ui.voice.VoiceViewModel
 import ai.openassistant.android.ui.auth.AuthPocScreen
 import ai.openassistant.android.ui.voice.VoiceAssistantScreen
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.viewModels
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import ai.openassistant.android.ui.AppShell
@@ -22,12 +26,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
+    // The same instances the screens get from viewModel(): one per activity.
+    private val voice: VoiceViewModel by viewModels()
+    private val agent: AgentViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val client = ChatGptPlanClient(applicationContext)
+        // One brain: the voice assistant hands phone tasks to the agent.
+        voice.attachAgent(agent)
 
         setContent {
             var account by remember { mutableStateOf<ConnectedAccount?>(null) }
@@ -53,6 +66,18 @@ class MainActivity : ComponentActivity() {
                         onOpenVoice = { showVoice = true },
                     )
                     else -> {
+                        // A task started by voice runs in other apps; bring the Agent tab forward
+                        // when it needs the user (an approval, or a pause they must resume).
+                        LaunchedEffect(Unit) {
+                            agent.task
+                                .map { it?.state == TaskState.AwaitingApproval || it?.state == TaskState.Waiting }
+                                .distinctUntilChanged()
+                                .filter { it }
+                                .collect {
+                                    showVoice = true
+                                    showAgent = true
+                                }
+                        }
                         val tab = when {
                             showVoice != true -> Tab.Account
                             showAgent -> Tab.Agent

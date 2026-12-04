@@ -299,8 +299,9 @@ class ChatGptPlanClient(context: Context) {
         instructions: String? = null,
         /** Called with the model the server reports as serving the request (response metadata). */
         onServedModel: ((String) -> Unit)? = null,
+        reasoningEffort: String? = null,
     ): Flow<String> = callbackFlow {
-        val payload = ResponsesStream.buildPayload(model, input, instructions)
+        val payload = ResponsesStream.buildPayload(model, input, instructions, reasoningEffort)
         fun request(token: String) = Request.Builder()
             .url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $token")

@@ -23,6 +23,8 @@ import ai.openassistant.android.agent.safety.ContentSource
 import ai.openassistant.android.agent.safety.TaintPolicy
 import ai.openassistant.android.agent.safety.TaskTaint
 import ai.openassistant.android.agent.safety.UntrustedContent
+import ai.openassistant.android.agent.screen.ElementResolver
+import ai.openassistant.android.agent.screen.Resolution
 import ai.openassistant.android.agent.screen.ScreenSerializer
 import ai.openassistant.android.agent.screen.ScreenState
 import ai.openassistant.android.agent.tools.ToolContext
@@ -59,6 +61,10 @@ data class TaskConfig(
     val strictTransitions: Boolean = false,
     /** Observer for every state change (execution tracing, tests). StateFlow alone conflates. */
     val onStateChange: (TaskState, String) -> Unit = { _, _ -> },
+    /** Timing: each planner call's duration and how many actions it planned. */
+    val onPlannerCall: (ms: Long, actions: Int) -> Unit = { _, _ -> },
+    /** Timing: each executed action's duration (dispatch to verified result) and status. */
+    val onActionDone: (ms: Long, status: ActionStatus) -> Unit = { _, _ -> },
 )
 
 /**
@@ -145,6 +151,9 @@ class TaskRunner(
         var invalidOutputs = 0
         var script = initialScript
         val stepBudget = config.maxSteps + (initialScript?.maxActions ?: 0)
+        // Further actions the planner planned on an earlier screen, and that screen.
+        val queued = ArrayDeque<PlannerDecision>()
+        var queuedOn: ScreenState? = null
 
         for (step in 1..stepBudget) {
             move(TaskState.Planning, "Step $step: looking at the screen")
@@ -181,10 +190,30 @@ class TaskRunner(
             }
             val fromScript = scripted != null
 
+            // --- A follow-up the planner already chose, if its target is still on screen ---
+            var followUp: PlannerDecision? = null
+            val base = queuedOn
+            if (scripted == null && base != null && queued.isNotEmpty()) {
+                val next = queued.removeFirst()
+                if (base.packageName == screen.packageName && targetsStillThere(next.action, base, screen)) {
+                    followUp = next
+                } else {
+                    audit(taskId, "follow_up_dropped", describe(next.action, base, forUser = false))
+                    queued.clear()
+                }
+            }
+            if (queued.isEmpty() && followUp == null) queuedOn = null
+            // A follow-up is described, classified and resolved against the screen it was planned on;
+            // the executor relocates its element on the current screen or refuses it.
+            val actScreen = if (followUp != null && base != null) base else screen
+
             val decision: PlannerDecision
             if (scripted != null) {
                 move(TaskState.Planning, "Step $step: ${scripted.thought}")
                 decision = scripted
+            } else if (followUp != null) {
+                move(TaskState.Planning, "Step $step: next planned action")
+                decision = followUp
             } else {
                 val remembered = memory?.relevant(goal, screen.packageName).orEmpty()
                 if (remembered.any { it.untrusted }) taint.mark(ContentSource.UnverifiedMemory)
@@ -206,7 +235,9 @@ class TaskRunner(
                 )
                 hints.clear()
                 move(TaskState.Planning, "Step $step: deciding what to do")
+                val plannedAt = port.now()
                 val outcome = interruptible { planner.decide(request) }
+                config.onPlannerCall(port.now() - plannedAt, (outcome as? PlannerOutcome.Decided)?.let { 1 + it.followUps.size } ?: 0)
                 if (outcome == null) {
                     handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
                     hints += "The user took control and has handed it back. The screen may have changed."
@@ -222,7 +253,12 @@ class TaskRunner(
                         hints += "Your previous reply was rejected: ${outcome.reason} Reply with exactly one JSON object as specified."
                         continue
                     }
-                    is PlannerOutcome.Decided -> outcome.decision.also { invalidOutputs = 0 }
+                    is PlannerOutcome.Decided -> outcome.decision.also {
+                        invalidOutputs = 0
+                        queued.clear()
+                        queued.addAll(outcome.followUps)
+                        queuedOn = screen.takeIf { outcome.followUps.isNotEmpty() }
+                    }
                 }
             }
             val action = decision.action
@@ -234,17 +270,17 @@ class TaskRunner(
 
             when (action) {
                 is AgentAction.Answer -> {
-                    rememberOutcome(goal, screen, steps, success = true)
+                    rememberOutcome(goal, actScreen, steps, success = true)
                     return finish(taskId, TaskState.Completed, action.text, answer = action.text, steps = steps)
                 }
                 is AgentAction.Status -> {
-                    rememberOutcome(goal, screen, steps, success = action.success)
+                    rememberOutcome(goal, actScreen, steps, success = action.success)
                     val state = if (action.success) TaskState.Completed else TaskState.Failed
                     val message = action.message.ifBlank { if (action.success) "Done." else "This task cannot be completed." }
                     return finish(taskId, state, message, answer = action.message.takeIf { action.success && it.isNotBlank() }, steps = steps)
                 }
                 is AgentAction.RequestTakeover -> {
-                    steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "Takeover"), signature(action, screen), null, null, "handed to user")
+                    steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "Takeover"), signature(action, actScreen), null, null, "handed to user")
                     publishSteps(steps)
                     audit(taskId, "takeover_requested", action.reason.take(200))
                     takeover.value = true
@@ -260,7 +296,7 @@ class TaskRunner(
             val tool = (action as? AgentAction.UseTool)?.let { tools.validate(it.tool, it.arguments) }
             if (tool is ToolValidation.Invalid) {
                 hints += tool.reason
-                steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "invalid tool"), signature(action, screen), null, null, tool.reason)
+                steps += StepRecord(step, decision, RiskAssessment(RiskLevel.Low, SideEffect.None, "invalid tool"), signature(action, actScreen), null, null, tool.reason)
                 publishSteps(steps)
                 invalidOutputs++
                 if (invalidOutputs > config.maxInvalidOutputs) return finish(taskId, TaskState.Failed, tool.reason, steps = steps)
@@ -269,15 +305,16 @@ class TaskRunner(
             val baseRisk = if (tool is ToolValidation.Valid) {
                 RiskAssessment(tool.tool.risk, tool.tool.sideEffects.firstOrNull() ?: SideEffect.None, "Tool ${tool.tool.name}")
             } else {
-                RiskClassifier.assess(action, screen)
+                RiskClassifier.assess(action, actScreen)
             }
             // Raise-only: self-protection and taint can make a step need approval, never the reverse.
-            val risk = TaintPolicy.assess(baseRisk, action, screen, taint, (tool as? ToolValidation.Valid)?.tool, ownPackage)
-            val description = describe(action, screen, forUser = true)
+            val risk = TaintPolicy.assess(baseRisk, action, actScreen, taint, (tool as? ToolValidation.Valid)?.tool, ownPackage)
+            val description = describe(action, actScreen, forUser = true)
 
             if (risk.forbidden) {
-                audit(taskId, "forbidden", "${describe(action, screen, forUser = false)}: ${risk.reason}", risk.level)
-                steps += StepRecord(step, decision, risk, signature(action, screen), null, null, "forbidden")
+                queued.clear()
+                audit(taskId, "forbidden", "${describe(action, actScreen, forUser = false)}: ${risk.reason}", risk.level)
+                steps += StepRecord(step, decision, risk, signature(action, actScreen), null, null, "forbidden")
                 publishSteps(steps)
                 takeover.value = true
                 handOver(taskId, "This step needs you: ${risk.reason}. Do it yourself, then tap Resume.")
@@ -290,21 +327,22 @@ class TaskRunner(
                 val req = ApprovalRequest("$taskId-$step", goal, action, description, risk, taint.sources)
                 move(TaskState.AwaitingApproval, "Waiting for your OK: $description")
                 _snapshot.update { it?.copy(pendingApproval = req) }
-                audit(taskId, "approval_requested", describe(action, screen, forUser = false), risk.level)
+                audit(taskId, "approval_requested", describe(action, actScreen, forUser = false), risk.level)
                 val answer = interruptible { approvals.request(req) } ?: ApprovalDecision.TakeOver
                 _snapshot.update { it?.copy(pendingApproval = null) }
-                audit(taskId, "approval_${answer.name.lowercase()}", describe(action, screen, forUser = false), risk.level)
+                audit(taskId, "approval_${answer.name.lowercase()}", describe(action, actScreen, forUser = false), risk.level)
+                if (answer != ApprovalDecision.Approved) queued.clear()
                 when (answer) {
                     ApprovalDecision.Approved -> Unit
                     ApprovalDecision.Denied -> {
-                        steps += StepRecord(step, decision, risk, signature(action, screen), null, null, "declined by user")
+                        steps += StepRecord(step, decision, risk, signature(action, actScreen), null, null, "declined by user")
                         publishSteps(steps)
                         move(TaskState.Planning, "You declined: $description")
                         hints += "The user declined \"$description\". Do not try it again; find another way or finish with status infeasible."
                         if (fromScript) {
                             // A routine cannot route around a step the user refused.
                             script = null
-                            audit(taskId, "routine_lost", "declined: ${describe(action, screen, forUser = false)}")
+                            audit(taskId, "routine_lost", "declined: ${describe(action, actScreen, forUser = false)}")
                             if (!fallbackToPlanner) return finish(taskId, TaskState.Failed, "You declined: $description", steps = steps)
                         }
                         continue
@@ -322,20 +360,24 @@ class TaskRunner(
             // --- Execute and verify ---
             move(TaskState.Executing, description)
             val result = interruptible {
-                if (tool is ToolValidation.Valid) runTool(taskId, step, action, tool, goal) else executor.execute("$taskId-$step", action, screen)
+                if (tool is ToolValidation.Valid) runTool(taskId, step, action, tool, goal) else executor.execute("$taskId-$step", action, actScreen)
             }
             if (result == null) {
+                queued.clear()
                 handOver(taskId, "You have control. Tap Resume when you want the assistant to continue.")
                 hints += "The user took control during \"$description\" and handed it back. Check whether it happened."
                 // The routine's next lookup checks whether the step happened.
                 if (fromScript) script?.completed(StepOutcome.UserDidIt)
                 continue
             }
+            config.onActionDone(result.durationMs, result.status)
+            // The rest of a plan only makes sense if this step did what was expected.
+            if (!result.ok || result.verification == Verification.Unexpected) queued.clear()
             move(TaskState.Verifying, "Checking the result")
-            val record = StepRecord(step, decision, risk, signature(action, screen), result, result.resultingScreen?.fingerprint)
+            val record = StepRecord(step, decision, risk, signature(action, actScreen), result, result.resultingScreen?.fingerprint)
             steps += record
             publishSteps(steps)
-            audit(taskId, "action", "${describe(action, screen, forUser = false)} -> ${result.status} (${result.verification}, ${result.durationMs} ms)", risk.level)
+            audit(taskId, "action", "${describe(action, actScreen, forUser = false)} -> ${result.status} (${result.verification}, ${result.durationMs} ms)", risk.level)
 
             if (tool is ToolValidation.Valid) {
                 // Tool output is third-party data: it goes to the planner as untrusted content, not feedback.
@@ -357,7 +399,7 @@ class TaskRunner(
                 consecutiveFailures = 0
             } else {
                 consecutiveFailures++
-                hints += "The last action (${describe(action, screen, forUser = false)}) ${statusText(result)}"
+                hints += "The last action (${describe(action, actScreen, forUser = false)}) ${statusText(result)}"
             }
             if (consecutiveFailures >= config.maxConsecutiveFailures) {
                 return finish(taskId, TaskState.Failed, "Stopped after $consecutiveFailures failed actions in a row. Last problem: ${result.error ?: result.status}", steps = steps)
@@ -397,6 +439,18 @@ class TaskRunner(
             error = r.output.take(500),
             resultingScreen = port.readScreen(),
         )
+    }
+
+    /** True when every element [action] targets on [planned] can still be found on [now] (same identity, nearby). */
+    private fun targetsStillThere(action: AgentAction, planned: ScreenState, now: ScreenState): Boolean {
+        val ref = when (action) {
+            is AgentAction.Click -> action.target
+            is AgentAction.LongPress -> action.target
+            is AgentAction.InputText -> action.target
+            is AgentAction.Scroll -> action.target
+            else -> null
+        } ?: return true
+        return ElementResolver.resolve(ref.ref, ref.snapshotId, planned, now) !is Resolution.Stale
     }
 
     /** Runs [block]; returns null if the user takes over while it runs (the block is cancelled). */

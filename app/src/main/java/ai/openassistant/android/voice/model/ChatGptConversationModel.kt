@@ -19,13 +19,31 @@ import java.io.IOException
  * [ConversationModel] backed by the existing [ChatGptPlanClient]: same OAuth credentials,
  * same plan-usage request path, no API key and no fallback to API billing.
  */
+/** The two ChatGPT plan calls the model needs; a seam so the retry rules can be unit tested. */
+interface PlanBackend {
+    suspend fun listModelSlugs(): List<String>
+    fun stream(model: String, input: List<ResponseInputMessage>, instructions: String?, reasoningEffort: String?, onServedModel: (String) -> Unit): Flow<String>
+}
+
 class ChatGptConversationModel(
-    private val client: ChatGptPlanClient,
+    private val client: PlanBackend,
     private val instructions: String? = VOICE_INSTRUCTIONS,
+    /** Sent as `reasoning.effort` ("low" answers sooner); dropped for good if the server rejects it. */
+    private val reasoningEffort: String? = null,
+    /** Use a smaller listed model ("…-mini") when there is one, for latency-bound work. */
+    private val preferFastModel: Boolean = false,
 ) : ConversationModel {
+    constructor(
+        client: ChatGptPlanClient,
+        instructions: String? = VOICE_INSTRUCTIONS,
+        reasoningEffort: String? = null,
+        preferFastModel: Boolean = false,
+    ) : this(PlanClientBackend(client), instructions, reasoningEffort, preferFastModel)
+
     private val modelLock = Mutex()
     @Volatile private var modelSlug: String? = null
     @Volatile private var instructionsRejected = false
+    @Volatile private var reasoningRejected = false
     private val _servedModel = MutableStateFlow<String?>(null)
 
     /** The model the server reported for the latest response — not the model's self-description. */
@@ -41,17 +59,25 @@ class ChatGptConversationModel(
         try {
             val slug = resolveModel()
             var emitted = false
-            try {
-                client.streamResponse(slug, input, instructions.takeUnless { instructionsRejected }, recordModel)
-                    .collect { emitted = true; emit(it) }
-            } catch (e: ChatGptHttpException) {
-                // `instructions` is part of the Responses API, but if this account's plan path
-                // rejects it, retry once without it and remember the outcome.
-                if (e.status != 400 || emitted || instructionsRejected || instructions == null ||
-                    e.message?.contains("instructions", ignoreCase = true) != true
-                ) throw e
-                instructionsRejected = true
-                client.streamResponse(slug, input, null, recordModel).collect { emit(it) }
+            while (true) {
+                val sendInstructions = instructions != null && !instructionsRejected
+                val sendReasoning = reasoningEffort != null && !reasoningRejected
+                try {
+                    client.stream(
+                        slug, input, instructions.takeIf { sendInstructions }, reasoningEffort.takeIf { sendReasoning }, recordModel,
+                    ).collect { emitted = true; emit(it) }
+                    break
+                } catch (e: ChatGptHttpException) {
+                    // `instructions` and `reasoning` are part of the Responses API, but if this account's
+                    // plan path or model rejects one, retry without it and remember the outcome.
+                    if (e.status != 400 || emitted) throw e
+                    val detail = e.message.orEmpty()
+                    when {
+                        sendReasoning && (detail.contains("reasoning", true) || detail.contains("effort", true)) -> reasoningRejected = true
+                        sendInstructions && detail.contains("instructions", true) -> instructionsRejected = true
+                        else -> throw e
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -65,7 +91,7 @@ class ChatGptConversationModel(
     private suspend fun resolveModel(): String {
         modelSlug?.let { return it }
         return modelLock.withLock {
-            modelSlug ?: (client.listModels().firstOrNull()?.slug
+            modelSlug ?: (pickModel(client.listModelSlugs(), preferFastModel)
                 ?: throw ConversationModelException(
                     "No models are available for this ChatGPT account.",
                     ConversationModelException.Kind.Server,
@@ -100,10 +126,25 @@ class ChatGptConversationModel(
     }
 
     companion object {
+        /** The first listed model, or with [preferFast] the first "mini" one when the account lists one. */
+        fun pickModel(slugs: List<String>, preferFast: Boolean): String? {
+            if (preferFast) slugs.firstOrNull { FAST.containsMatchIn(it) }?.let { return it }
+            return slugs.firstOrNull()
+        }
+
+        private val FAST = Regex("(?i)(?:^|[-_.])mini(?:$|[-_.])")
+
         const val VOICE_INSTRUCTIONS =
             "You are Open Assistant, a helpful voice assistant on the user's Android phone. " +
                 "Your replies are read aloud by text-to-speech, so answer in natural spoken sentences. " +
                 "Be concise: one to three short sentences unless the user asks for more detail. " +
                 "Do not use markdown, lists, tables, code blocks, emoji, or URLs unless the user explicitly asks."
     }
+}
+
+/** [PlanBackend] over the real [ChatGptPlanClient]: same OAuth credentials and request path. */
+private class PlanClientBackend(private val client: ChatGptPlanClient) : PlanBackend {
+    override suspend fun listModelSlugs(): List<String> = client.listModels().map { it.slug }
+    override fun stream(model: String, input: List<ResponseInputMessage>, instructions: String?, reasoningEffort: String?, onServedModel: (String) -> Unit) =
+        client.streamResponse(model, input, instructions, onServedModel, reasoningEffort)
 }

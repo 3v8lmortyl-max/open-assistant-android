@@ -276,20 +276,12 @@ class AccessibilityDevicePort(
     private fun global(svc: AccessibilityService, action: Int): CommandResult =
         if (svc.performGlobalAction(action)) CommandResult.Dispatched else CommandResult.Rejected("System navigation was refused.")
 
-    private fun launchApp(svc: AccessibilityService, query: String): CommandResult {
-        val pm = svc.packageManager
-        val direct = query.takeIf { '.' in it && ' ' !in it }?.let { pm.getLaunchIntentForPackage(it) }
-        val intent = direct ?: run {
-            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val apps = pm.queryIntentActivities(launcher, PackageManager.MATCH_DEFAULT_ONLY)
-            val q = query.trim().lowercase()
-            val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == q }
-                ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
-                ?: return CommandResult.Rejected("No installed app called \"$query\".")
-            pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-        } ?: return CommandResult.Rejected("\"$query\" cannot be opened.")
-        return startIntent(svc, intent)
-    }
+    private fun launchApp(svc: AccessibilityService, query: String): CommandResult =
+        when (val found = findApp(svc.packageManager, query)) {
+            AppLookup.NotInstalled -> CommandResult.Rejected("No installed app called \"$query\".")
+            AppLookup.NotLaunchable -> CommandResult.Rejected("\"$query\" cannot be opened.")
+            is AppLookup.Found -> startIntent(svc, found.intent)
+        }
 
     private fun startIntent(svc: AccessibilityService, intent: Intent): CommandResult = try {
         svc.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -300,18 +292,7 @@ class AccessibilityDevicePort(
         CommandResult.Rejected("Android did not allow opening that screen.")
     }
 
-    private fun settingsAction(page: SettingsPage) = when (page) {
-        SettingsPage.Main -> Settings.ACTION_SETTINGS
-        SettingsPage.Wifi -> Settings.ACTION_WIFI_SETTINGS
-        SettingsPage.Bluetooth -> Settings.ACTION_BLUETOOTH_SETTINGS
-        SettingsPage.Display -> Settings.ACTION_DISPLAY_SETTINGS
-        SettingsPage.Sound -> Settings.ACTION_SOUND_SETTINGS
-        SettingsPage.Battery -> Intent.ACTION_POWER_USAGE_SUMMARY
-        SettingsPage.Apps -> Settings.ACTION_APPLICATION_SETTINGS
-        SettingsPage.Location -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
-        SettingsPage.DateTime -> Settings.ACTION_DATE_SETTINGS
-        SettingsPage.Accessibility -> Settings.ACTION_ACCESSIBILITY_SETTINGS
-    }
+    private fun settingsAction(page: SettingsPage) = settingsIntentAction(page)
 
     private companion object {
         const val MAX_DEPTH = 80
@@ -319,8 +300,41 @@ class AccessibilityDevicePort(
     }
 }
 
-/** Full screen size in pixels, the space accessibility bounds are in. */
-@Suppress("DEPRECATION")
+/** The intent action that opens [page]. */
+fun settingsIntentAction(page: SettingsPage): String = when (page) {
+    SettingsPage.Main -> Settings.ACTION_SETTINGS
+    SettingsPage.Wifi -> Settings.ACTION_WIFI_SETTINGS
+    SettingsPage.Bluetooth -> Settings.ACTION_BLUETOOTH_SETTINGS
+    SettingsPage.Display -> Settings.ACTION_DISPLAY_SETTINGS
+    SettingsPage.Sound -> Settings.ACTION_SOUND_SETTINGS
+    SettingsPage.Battery -> Intent.ACTION_POWER_USAGE_SUMMARY
+    SettingsPage.Apps -> Settings.ACTION_APPLICATION_SETTINGS
+    SettingsPage.Location -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+    SettingsPage.DateTime -> Settings.ACTION_DATE_SETTINGS
+    SettingsPage.Accessibility -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+}
+
+sealed interface AppLookup {
+    data class Found(val intent: Intent, val label: String) : AppLookup
+    data object NotInstalled : AppLookup
+    data object NotLaunchable : AppLookup
+}
+
+/** Finds an installed launcher app by package name or label: exact label first, then a label containing [query]. */
+fun findApp(pm: PackageManager, query: String): AppLookup {
+    query.takeIf { '.' in it && ' ' !in it }?.let { pkg ->
+        pm.getLaunchIntentForPackage(pkg)?.let { return AppLookup.Found(it, pkg) }
+    }
+    val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val apps = pm.queryIntentActivities(launcher, PackageManager.MATCH_DEFAULT_ONLY)
+    val q = query.trim().lowercase()
+    val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == q }
+        ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
+        ?: return AppLookup.NotInstalled
+    val intent = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return AppLookup.NotLaunchable
+    return AppLookup.Found(intent, match.loadLabel(pm).toString())
+}
+
 /** Packages of the installed home screen (launcher) apps. */
 fun homePackages(pm: PackageManager): Set<String> = runCatching {
     pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
@@ -328,6 +342,8 @@ fun homePackages(pm: PackageManager): Set<String> = runCatching {
         .toSet()
 }.getOrDefault(emptySet())
 
+/** Full screen size in pixels, the space accessibility bounds are in. */
+@Suppress("DEPRECATION")
 internal fun screenSizeOf(svc: AccessibilityService): Pair<Int, Int> {
     val wm = svc.getSystemService(android.view.WindowManager::class.java)
     return if (Build.VERSION.SDK_INT >= 30 && wm != null) {

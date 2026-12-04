@@ -20,7 +20,8 @@ data class PlannerDecision(
 )
 
 sealed interface ParseResult {
-    data class Ok(val decision: PlannerDecision) : ParseResult
+    /** [followUps] are further actions planned on the same screen ("then"); each is re-checked before it runs. */
+    data class Ok(val decision: PlannerDecision, val followUps: List<PlannerDecision> = emptyList()) : ParseResult
     data class Invalid(val reason: String) : ParseResult
 }
 
@@ -38,6 +39,7 @@ object ActionParser {
     const val MAX_TEXT = 2_000
     const val MAX_MESSAGE = 1_000
     const val MAX_WAIT_MS = 10_000L
+    const val MAX_FOLLOW_UPS = 2
     private val refPattern = Regex("^e\\d{1,4}$")
 
     fun parse(raw: String, snapshotId: String): ParseResult {
@@ -50,19 +52,44 @@ object ActionParser {
         val actionJson = root.optJSONObject("action") ?: root.takeIf { it.has("action_type") }
             ?: return ParseResult.Invalid("Missing \"action\" object.")
         return try {
-            ParseResult.Ok(
-                PlannerDecision(
-                    action = parseAction(actionJson, snapshotId),
-                    thought = root.optString("thought").take(MAX_MESSAGE),
-                    expectation = root.optString("expectation").take(MAX_MESSAGE),
-                    ignoredClaims = (root.keys().asSequence() + actionJson.keys().asSequence())
-                        .map { it.lowercase() }.filter { it in TaintPolicy.AUTHORIZATION_CLAIM_KEYS }.toSet(),
-                ),
+            val decision = PlannerDecision(
+                action = parseAction(actionJson, snapshotId),
+                thought = root.optString("thought").take(MAX_MESSAGE),
+                expectation = root.optString("expectation").take(MAX_MESSAGE),
+                ignoredClaims = (root.keys().asSequence() + actionJson.keys().asSequence())
+                    .map { it.lowercase() }.filter { it in TaintPolicy.AUTHORIZATION_CLAIM_KEYS }.toSet(),
             )
+            ParseResult.Ok(decision, followUps(root, decision, snapshotId))
         } catch (e: InvalidAction) {
             ParseResult.Invalid(e.message ?: "Invalid action.")
         }
     }
+
+    /**
+     * Up to [MAX_FOLLOW_UPS] actions from `"then"`, kept only while each is a plain on-screen action
+     * (click, input_text, scroll). The list stops at the first one that is anything else or invalid:
+     * a follow-up is an optimisation, never a reason to reject the main action.
+     */
+    private fun followUps(root: JSONObject, first: PlannerDecision, snapshotId: String): List<PlannerDecision> {
+        if (!first.action.chainable) return emptyList()
+        val then = root.optJSONArray("then") ?: return emptyList()
+        val out = ArrayList<PlannerDecision>()
+        for (i in 0 until minOf(then.length(), MAX_FOLLOW_UPS)) {
+            val item = then.optJSONObject(i) ?: break
+            val json = item.optJSONObject("action") ?: item
+            val action = try { parseAction(json, snapshotId) } catch (e: InvalidAction) { break }
+            if (!action.chainable) break
+            // Typing needs a named field: the focus may have moved by the time a follow-up runs.
+            if (action is AgentAction.InputText && action.target == null) break
+            // A model can't grant itself permission in a follow-up either; such a chain is not trusted.
+            if ((item.keys().asSequence() + json.keys().asSequence()).any { it.lowercase() in TaintPolicy.AUTHORIZATION_CLAIM_KEYS }) break
+            out += PlannerDecision(action, thought = "Planned with the previous step", expectation = item.optString("expectation").take(MAX_MESSAGE))
+        }
+        return out
+    }
+
+    private val AgentAction.chainable: Boolean
+        get() = this is AgentAction.Click || this is AgentAction.InputText || this is AgentAction.Scroll
 
     private class InvalidAction(message: String) : Exception(message)
 
