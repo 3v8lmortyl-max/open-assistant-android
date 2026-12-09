@@ -1,0 +1,21 @@
+{
+  "name": "frostseed",
+  "private": true,
+  "description": "Frostseed Vault: an original procedural first-person shooter for phone and desktop browsers, built into one HTML file.",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:min": "node build.mjs --min",
+    "test": "node tests/route.cjs && node tests/secrets.cjs && node tests/touch.cjs && node tests/death.cjs",
+    "test:route": "node tests/route.cjs",
+    "test:secrets": "node tests/secrets.cjs",
+    "test:boss": "node tests/boss.cjs",
+    "test:death": "node tests/death.cjs",
+    "test:touch": "node tests/touch.cjs",
+    "test:portrait": "node tests/portrait.cjs",
+    "smoke": "node tests/play.cjs",
+    "map": "node tests/map.cjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.63.0"
+  }
+}
